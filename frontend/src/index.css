@@ -1,0 +1,105 @@
+@import "tailwindcss";
+
+:root {
+  --obsidian: #050507;
+  --charcoal: #101014;
+  --charcoal-elevated: rgba(16, 16, 20, 0.78);
+  --gold: #d8b77a;
+  --ivory: #f5f1e8;
+  --silver: #8e919b;
+  --emerald: #42d6a4;
+  --coral: #ff657c;
+  --hairline: rgba(245, 241, 232, 0.09);
+  --hairline-gold: rgba(216, 183, 122, 0.34);
+}
+
+html, body {
+  margin: 0;
+  background-color: var(--obsidian);
+  color: var(--ivory);
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+  overflow-x: hidden;
+}
+
+.font-display {
+  font-family: "Iowan Old Style", "Palatino Linotype", Georgia, "Times New Roman", serif;
+  letter-spacing: -0.015em;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle luxury film grain overlay */
+.universe-grain::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 60;
+  opacity: 0.025;
+  background-image: radial-gradient(rgba(245, 241, 232, 0.8) 0.5px, transparent 0.5px);
+  background-size: 3px 3px;
+}
+
+.spatial-panel {
+  background: var(--charcoal-elevated);
+  border: 1px solid var(--hairline);
+  backdrop-filter: blur(20px) saturate(135%);
+  -webkit-backdrop-filter: blur(20px) saturate(135%);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+
+.editorial-rule {
+  border-top: 1px solid var(--hairline);
+}
+
+/* Cinematic intro animations (stays mounted until both timer & data are ready) */
+@keyframes ringExpand {
+  0% { transform: scale(0.72) rotate(-18deg); opacity: 0; }
+  45% { opacity: 0.9; }
+  100% { transform: scale(1) rotate(0deg); opacity: 0.78; }
+}
+
+@keyframes ringOrbitSlow {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes wordmarkRise {
+  0% { opacity: 0; transform: translateY(10px); letter-spacing: 0.34em; }
+  100% { opacity: 1; transform: translateY(0); letter-spacing: 0.24em; }
+}
+
+.intro-ring { animation: ringExpand 1.15s cubic-bezier(0.22, 1, 0.36, 1) forwards, ringOrbitSlow 12s linear 1.15s infinite; }
+.intro-wordmark { animation: wordmarkRise 0.9s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+.intro-overlay {
+  transition: opacity 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.intro-overlay.intro-exiting {
+  opacity: 0;
+  pointer-events: none;
+}
+
+@keyframes spatialEnter {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.spatial-enter {
+  animation: spatialEnter 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(216, 183, 122, 0.22); border-radius: 999px; }
+
+:focus-visible {
+  outline: 1.5px solid var(--gold);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .intro-ring, .intro-wordmark, .intro-overlay, .spatial-enter {
+    animation: none !important;
+  }
+}

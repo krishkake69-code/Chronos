@@ -1,0 +1,219 @@
+from __future__ import annotations
+from typing import Dict, List, Literal, Optional
+from pydantic import BaseModel, Field
+
+
+class AssetMeta(BaseModel):
+    symbol: str
+    name: str
+    sector: str
+    asset_class: Literal["equity", "bank", "index", "commodity", "fx", "bond"]
+    currency: str = "INR"
+    default_weight: float = 0.0
+    annual_mu_assumption: float
+    annual_vol_assumption: float
+    description: str
+
+
+class DatasetSummary(BaseModel):
+    provenance: str
+    is_synthetic: bool
+    notice: str
+    start_date: str
+    end_date: str
+    trading_days: int
+    assets: List[AssetMeta]
+    dates: List[str]
+    prices: Dict[str, List[float]]
+    latest_prices: Dict[str, float]
+    annual_return: Dict[str, float]
+    annual_vol: Dict[str, float]
+    max_drawdown: Dict[str, float]
+    correlation: List[List[float]]
+    covariance_annual: List[List[float]]
+    symbols: List[str]
+
+
+class SimulationRequest(BaseModel):
+    weights: Dict[str, float]
+    n_paths: int = Field(default=10000, ge=500, le=25000)
+    horizon_days: int = Field(default=252, ge=10, le=756)
+    model: Literal["gbm", "student_t", "garch"] = "student_t"
+    df_t: float = Field(default=5.0, ge=3.0, le=30.0)
+    seed: int = 42
+    use_ledoit_wolf: bool = True
+    risk_free_rate: float = Field(default=0.065, ge=0.0, le=0.25)
+
+
+class SimulationResponse(BaseModel):
+    model: str
+    n_paths: int
+    horizon_days: int
+    seed: int
+    use_ledoit_wolf: bool
+    expected_return_annual: float
+    volatility_annual: float
+    sharpe_ratio: float
+    var_95: float
+    var_99: float
+    cvar_95: float
+    cvar_99: float
+    max_drawdown_median: float
+    max_drawdown_p95: float
+    prob_loss: float
+    terminal_return_mean: float
+    terminal_return_std: float
+    percentile_days: List[int]
+    percentile_bands: Dict[str, List[float]]
+    histogram_bins: List[float]
+    histogram_counts: List[int]
+    risk_contributions: Dict[str, float]
+    garch_params: Optional[Dict[str, Dict[str, float]]] = None
+    garch_fallback_used: bool = False
+    warnings: List[str] = Field(default_factory=list)
+
+
+class FactorShock(BaseModel):
+    oil_pct: float = Field(default=0.0, ge=-80.0, le=200.0)
+    inrusd_pct: float = Field(default=0.0, ge=-30.0, le=50.0, description="Positive means INR depreciates vs USD")
+    rate_bps: float = Field(default=0.0, ge=-400.0, le=600.0)
+    banking_stress: float = Field(default=0.0, ge=0.0, le=1.0)
+    tech_crash: float = Field(default=0.0, ge=0.0, le=1.0)
+    global_recession: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+class ScenarioRequest(BaseModel):
+    scenario_id: Optional[str] = None
+    custom_shocks: Optional[FactorShock] = None
+    weights: Optional[Dict[str, float]] = None
+    propagation_steps: int = Field(default=4, ge=1, le=8)
+    damping: float = Field(default=0.45, ge=0.05, le=0.8)
+
+
+class ScenarioAssetImpact(BaseModel):
+    symbol: str
+    name: str
+    sector: str
+    first_order_pct: float
+    cascading_pct: float
+    total_pct: float
+    portfolio_loss_contrib_pct: float
+    stress_score: float
+
+
+class ContagionFrame(BaseModel):
+    step: int
+    label: str
+    asset_impacts_pct: Dict[str, float]
+    cumulative_portfolio_pct: float
+
+
+class ScenarioResponse(BaseModel):
+    scenario_id: str
+    name: str
+    description: str
+    is_hypothetical: bool = True
+    disclaimer: str
+    shocks: FactorShock
+    portfolio_first_order_pct: float
+    portfolio_cascading_pct: float
+    portfolio_total_pct: float
+    sector_vulnerability: Dict[str, float]
+    asset_impacts: List[ScenarioAssetImpact]
+    contagion_timeline: List[ContagionFrame]
+    network_edges: List[Dict[str, object]]
+
+
+class OptimizationRequest(BaseModel):
+    min_weight: float = Field(default=0.0, ge=0.0, le=0.5)
+    max_weight: float = Field(default=0.35, ge=0.05, le=1.0)
+    risk_free_rate: float = Field(default=0.065, ge=0.0, le=0.25)
+    transaction_cost_bps: float = Field(default=10.0, ge=0.0, le=100.0)
+    current_weights: Optional[Dict[str, float]] = None
+    target_symbols: Optional[List[str]] = None
+    seed: int = 42
+
+
+class PortfolioProfile(BaseModel):
+    id: str
+    name: str
+    weights: Dict[str, float]
+    expected_return_annual: float
+    volatility_annual: float
+    sharpe_ratio: float
+    var_95_annual: float
+    cvar_95_annual: float
+    max_drawdown_est: float
+    turnover: float
+    tx_cost_pct: float
+    feasible: bool = True
+    note: str = ""
+
+
+class OptimizationResponse(BaseModel):
+    symbols: List[str]
+    portfolios: List[PortfolioProfile]
+    efficient_frontier: List[Dict[str, float]]
+    constraints: Dict[str, object]
+    scenario_comparison: List[Dict[str, object]]
+    warnings: List[str] = Field(default_factory=list)
+
+
+class BacktestRequest(BaseModel):
+    train_days: int = Field(default=252, ge=120, le=600)
+    rebalance_days: int = Field(default=21, ge=5, le=126)
+    transaction_cost_bps: float = Field(default=10.0, ge=0.0, le=100.0)
+    risk_free_rate: float = Field(default=0.065, ge=0.0, le=0.25)
+
+
+class BacktestSeries(BaseModel):
+    strategy: str
+    cumulative_returns: List[float]
+    drawdowns: List[float]
+    annual_return: float
+    annual_vol: float
+    sharpe_ratio: float
+    max_drawdown: float
+    total_turnover: float
+    total_tx_cost_pct: float
+    var95_exceptions: int
+    var95_exception_rate: float
+
+
+class BacktestResponse(BaseModel):
+    test_dates: List[str]
+    train_days: int
+    rebalance_days: int
+    transaction_cost_bps: float
+    no_lookahead_verified: bool
+    strategies: List[BacktestSeries]
+    honest_assessment: str
+
+
+class AnalystParseRequest(BaseModel):
+    prompt: str = Field(min_length=3, max_length=1000)
+    weights: Optional[Dict[str, float]] = None
+
+
+class AnalystParseResponse(BaseModel):
+    prompt: str
+    mode: Literal["deterministic", "gemini"]
+    parsed_shocks: FactorShock
+    confidence_note: str
+    extracted_clauses: List[str]
+    requires_review: bool = True
+    explanation_preview: str
+
+
+class AnalystExplainRequest(BaseModel):
+    scenario: ScenarioResponse
+    simulation: Optional[SimulationResponse] = None
+
+
+class AnalystExplainResponse(BaseModel):
+    mode: Literal["deterministic", "gemini"]
+    summary: str
+    top_risk_drivers: List[str]
+    assumptions: List[str]
+    limitations: List[str]
+    suggested_actions: List[str]
