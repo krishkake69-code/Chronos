@@ -1,7 +1,8 @@
 from __future__ import annotations
 import numpy as np
 from fastapi.testclient import TestClient
-from app.data import ALL_SYMBOLS, build_dataset_summary, compute_covariance, default_weights, get_market_data
+from app.data import ALL_SYMBOLS, build_dataset_summary, compute_covariance, default_weights, get_market_data, reset_market_data_cache
+from app.market_data import CACHE_PATH, read_cache_file
 from app.simulation import run_simulation
 from app.scenarios import run_scenario
 from app.optimizer import optimize_portfolios
@@ -17,7 +18,9 @@ from app.schemas import (
 from app.main import app
 
 
-def test_data_summary_and_psd_cov():
+def test_data_summary_and_psd_cov(monkeypatch):
+    monkeypatch.setenv("CHRONOS_DATA_MODE", "sample")
+    reset_market_data_cache()
     s = build_dataset_summary()
     assert len(s.symbols) == len(ALL_SYMBOLS)
     assert s.trading_days == 756
@@ -26,6 +29,23 @@ def test_data_summary_and_psd_cov():
     cov = compute_covariance(rets, use_ledoit_wolf=True)
     eigvals = np.linalg.eigvalsh(cov)
     assert np.all(eigvals > 0)
+
+
+def test_real_market_data_cache_and_psd(monkeypatch):
+    assert read_cache_file(CACHE_PATH) is not None, "Expected cached real market data at backend/data/market_cache.json"
+    monkeypatch.setenv("CHRONOS_DATA_MODE", "real")
+    monkeypatch.setenv("CHRONOS_ALLOW_NETWORK_FETCH", "0")
+    reset_market_data_cache()
+    s = build_dataset_summary()
+    assert s.is_synthetic is False
+    assert s.trading_days >= 200
+    assert s.provider and "Yahoo" in s.provider
+    assert s.latest_observation_date == s.end_date
+    for sym in ALL_SYMBOLS:
+        assert s.latest_prices[sym] > 0
+    _, _, rets = get_market_data()
+    cov = compute_covariance(rets, use_ledoit_wolf=True)
+    assert np.all(np.linalg.eigvalsh(cov) > 0)
 
 
 def test_simulation_reproducibility_and_var_cvar():

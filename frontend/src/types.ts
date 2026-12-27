@@ -8,11 +8,20 @@ export interface AssetMeta {
   annual_mu_assumption: number
   annual_vol_assumption: number
   description: string
+  exchange_symbol?: string
+  corporate_action_note?: string
 }
 
 export interface DatasetSummary {
   provenance: string
   is_synthetic: boolean
+  data_status?: string
+  provider?: string
+  fetched_at?: string | null
+  latest_observation_date?: string | null
+  is_stale?: boolean
+  coverage_note?: string
+  warnings?: string[]
   notice: string
   start_date: string
   end_date: string
@@ -211,11 +220,42 @@ export interface UserPreferences {
   updated_at?: string
 }
 
+export interface HoldingInput {
+  symbol: string
+  mode: 'weight' | 'quantity'
+  weight?: number
+  quantity?: number
+  avg_buy_price?: number
+}
+
+export interface WatchlistItem {
+  symbol: string
+  created_at: string
+}
+
+export interface MarketStatusResponse {
+  data_status: string
+  is_synthetic: boolean
+  is_stale: boolean
+  provider: string
+  fetched_at?: string | null
+  start_date?: string | null
+  end_date?: string | null
+  latest_observation_date?: string | null
+  trading_days: number
+  coverage_note: string
+  warnings: string[]
+  optional_providers: Record<string, boolean>
+}
+
 export interface SavedPortfolio {
   id: string
   name: string
   description: string
+  base_currency?: 'INR' | 'USD'
   weights: Record<string, number>
+  holdings?: HoldingInput[]
+  source?: 'user' | 'sample_import'
   is_active: boolean
   created_at: string
   updated_at: string
@@ -254,5 +294,6 @@ export interface WorkspaceResponse {
   saved_scenarios: SavedScenario[]
   simulation_history: SimulationHistoryItem[]
   optimization_history: OptimizationHistoryItem[]
+  watchlists: WatchlistItem[]
   preferences: UserPreferences
 }

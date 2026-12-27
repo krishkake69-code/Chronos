@@ -1,51 +1,75 @@
 from __future__ import annotations
 import math
+import os
 from datetime import date, timedelta
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from sklearn.covariance import LedoitWolf
+from .market_data import (
+    INSTRUMENT_REGISTRY,
+    MarketDataUnavailableError,
+    load_or_refresh_market_data,
+    optional_provider_status,
+    payload_to_arrays,
+)
 from .schemas import AssetMeta, DatasetSummary
 
-# 12 representative Indian & macro cross-asset instruments
+# 13 representative Indian & macro cross-asset instruments
 ASSET_UNIVERSE: List[AssetMeta] = [
-    AssetMeta(symbol="HDFCBANK", name="HDFC Bank", sector="Banking", asset_class="bank", default_weight=0.14,
+    AssetMeta(symbol="HDFCBANK", name="HDFC Bank", sector="Banking", asset_class="bank", currency="INR", default_weight=0.14,
               annual_mu_assumption=0.135, annual_vol_assumption=0.22,
+              exchange_symbol="HDFCBANK.NS",
               description="Largest private sector lender; sensitive to rates and credit cycles."),
-    AssetMeta(symbol="ICICIBANK", name="ICICI Bank", sector="Banking", asset_class="bank", default_weight=0.11,
+    AssetMeta(symbol="ICICIBANK", name="ICICI Bank", sector="Banking", asset_class="bank", currency="INR", default_weight=0.11,
               annual_mu_assumption=0.155, annual_vol_assumption=0.24,
+              exchange_symbol="ICICIBANK.NS",
               description="Diversified corporate and retail bank with high beta to domestic credit."),
-    AssetMeta(symbol="SBIN", name="State Bank of India", sector="Banking", asset_class="bank", default_weight=0.07,
+    AssetMeta(symbol="SBIN", name="State Bank of India", sector="Banking", asset_class="bank", currency="INR", default_weight=0.07,
               annual_mu_assumption=0.14, annual_vol_assumption=0.28,
+              exchange_symbol="SBIN.NS",
               description="Sovereign-backed lender sensitive to gilt yields and NPA stress."),
-    AssetMeta(symbol="RELIANCE", name="Reliance Industries", sector="Energy", asset_class="equity", default_weight=0.12,
+    AssetMeta(symbol="RELIANCE", name="Reliance Industries", sector="Energy", asset_class="equity", currency="INR", default_weight=0.12,
               annual_mu_assumption=0.145, annual_vol_assumption=0.23,
+              exchange_symbol="RELIANCE.NS",
               description="Refining, telecom, and retail conglomerate; linked to crude margins."),
-    AssetMeta(symbol="ONGC", name="ONGC", sector="Energy", asset_class="equity", default_weight=0.05,
+    AssetMeta(symbol="ONGC", name="ONGC", sector="Energy", asset_class="equity", currency="INR", default_weight=0.05,
               annual_mu_assumption=0.11, annual_vol_assumption=0.29,
+              exchange_symbol="ONGC.NS",
               description="Upstream crude producer; benefits moderately from higher Brent prices."),
-    AssetMeta(symbol="TCS", name="Tata Consultancy Services", sector="IT", asset_class="equity", default_weight=0.12,
+    AssetMeta(symbol="TCS", name="Tata Consultancy Services", sector="IT", asset_class="equity", currency="INR", default_weight=0.12,
               annual_mu_assumption=0.125, annual_vol_assumption=0.21,
+              exchange_symbol="TCS.NS",
               description="Global IT exporter; benefits from INR depreciation, hurt by US tech slowdown."),
-    AssetMeta(symbol="INFY", name="Infosys", sector="IT", asset_class="equity", default_weight=0.08,
+    AssetMeta(symbol="INFY", name="Infosys", sector="IT", asset_class="equity", currency="INR", default_weight=0.08,
               annual_mu_assumption=0.13, annual_vol_assumption=0.24,
+              exchange_symbol="INFY.NS",
               description="IT services leader with high sensitivity to global enterprise budgets."),
-    AssetMeta(symbol="ITC", name="ITC Ltd", sector="Consumer", asset_class="equity", default_weight=0.08,
+    AssetMeta(symbol="ITC", name="ITC Ltd", sector="Consumer", asset_class="equity", currency="INR", default_weight=0.08,
               annual_mu_assumption=0.115, annual_vol_assumption=0.17,
+              exchange_symbol="ITC.NS",
               description="Defensive FMCG and consumer staple holding."),
-    AssetMeta(symbol="TATAMOTORS", name="Tata Motors", sector="Auto", asset_class="equity", default_weight=0.06,
+    AssetMeta(symbol="TATAMOTORS", name="Tata Motors PV", sector="Auto", asset_class="equity", currency="INR", default_weight=0.06,
               annual_mu_assumption=0.16, annual_vol_assumption=0.33,
-              description="Cyclical automaker exposed to rates, crude, and global demand."),
-    AssetMeta(symbol="NIFTY50", name="NIFTY 50 Index", sector="Index", asset_class="index", default_weight=0.07,
+              exchange_symbol="TMPV.NS",
+              corporate_action_note=INSTRUMENT_REGISTRY["TATAMOTORS"].corporate_action_note,
+              description="Cyclical automaker (post-demerger NSE: TMPV.NS) exposed to rates, crude, and global demand."),
+    AssetMeta(symbol="NIFTY50", name="NIFTY 50 Index", sector="Index", asset_class="index", currency="INR", default_weight=0.07,
               annual_mu_assumption=0.125, annual_vol_assumption=0.16,
+              exchange_symbol="^NSEI",
               description="Broad Indian large-cap equity benchmark."),
-    AssetMeta(symbol="GOLD", name="Gold (MCX Proxy)", sector="Commodity", asset_class="commodity", default_weight=0.06,
+    AssetMeta(symbol="GOLD", name="Gold (COMEX Futures)", sector="Commodity", asset_class="commodity", currency="USD", default_weight=0.06,
               annual_mu_assumption=0.095, annual_vol_assumption=0.14,
-              description="Safe-haven hedge typically supported by INR weakness and risk-off shocks."),
-    AssetMeta(symbol="BRENT", name="Brent Crude (INR)", sector="Commodity", asset_class="commodity", default_weight=0.02,
+              exchange_symbol="GC=F",
+              corporate_action_note=INSTRUMENT_REGISTRY["GOLD"].corporate_action_note,
+              description="Safe-haven gold proxy (USD/oz); converted via USD/INR for INR valuation."),
+    AssetMeta(symbol="BRENT", name="Brent Crude Futures", sector="Commodity", asset_class="commodity", currency="USD", default_weight=0.02,
               annual_mu_assumption=0.06, annual_vol_assumption=0.34,
-              description="Global energy benchmark; major macro risk factor for Indian inflation."),
-    AssetMeta(symbol="USDINR", name="USD / INR FX", sector="FX", asset_class="fx", default_weight=0.02,
+              exchange_symbol="BZ=F",
+              corporate_action_note=INSTRUMENT_REGISTRY["BRENT"].corporate_action_note,
+              description="Global crude benchmark (USD/bbl); major macro risk factor for Indian inflation."),
+    AssetMeta(symbol="USDINR", name="USD / INR FX", sector="FX", asset_class="fx", currency="INR", default_weight=0.02,
               annual_mu_assumption=0.032, annual_vol_assumption=0.065,
+              exchange_symbol="INR=X",
               description="Dollar-rupee exchange rate; rises when INR depreciates."),
 ]
 
@@ -111,7 +135,6 @@ def _base_correlation_matrix(symbols: List[str]) -> np.ndarray:
     n = len(symbols)
     idx = {s: i for i, s in enumerate(symbols)}
     corr = np.eye(n)
-    # Sector baseline correlations
     for i, a in enumerate(symbols):
         for j, b in enumerate(symbols):
             if i >= j:
@@ -130,12 +153,10 @@ def _base_correlation_matrix(symbols: List[str]) -> np.ndarray:
             else:
                 v = 0.12
             corr[i, j] = corr[j, i] = v
-    # Overlay documented edges where stronger
     for src, dst, w, kind in ECONOMIC_EDGES:
         if src in idx and dst in idx and kind == "statistical":
             i, j = idx[src], idx[dst]
             corr[i, j] = corr[j, i] = w
-    # Nearest PSD fix via eigenvalue floor
     eigvals, eigvecs = np.linalg.eigh(corr)
     eigvals = np.maximum(eigvals, 0.04)
     psd = eigvecs @ np.diag(eigvals) @ eigvecs.T
@@ -144,7 +165,7 @@ def _base_correlation_matrix(symbols: List[str]) -> np.ndarray:
 
 
 def _generate_offline_dataset(n_days: int = 756, seed: int = 2026) -> Tuple[List[str], Dict[str, np.ndarray], np.ndarray]:
-    """Deterministic, volatility-clustered Student-t synthetic series calibrated to Indian market stylized facts."""
+    """Deterministic synthetic sample dataset — ONLY used when CHRONOS_DATA_MODE=sample."""
     rng = np.random.default_rng(seed)
     dates = _generate_trading_dates(n_days)
     n = len(ALL_SYMBOLS)
@@ -156,16 +177,11 @@ def _generate_offline_dataset(n_days: int = 756, seed: int = 2026) -> Tuple[List
     daily_mu = annual_mu / 252.0
     daily_vol = annual_vol / math.sqrt(252.0)
 
-    # Embedded realistic regime episodes (labeled synthetic historical-style shocks)
-    # 1) Mild banking jitter around day 160-185
-    # 2) Oil/FX stress around day 360-395
-    # 3) Global tech/growth drawdown around day 540-585
     returns = np.zeros((n_days, n))
     vol_state = np.ones(n)
     idx = {s: i for i, s in enumerate(ALL_SYMBOLS)}
 
     for t in range(n_days):
-        # Multivariate Student-t (df=6) innovations for realistic fat tails
         z = rng.standard_normal(n)
         chi = rng.chisquare(6.0)
         t_shocks = (z @ chol.T) / math.sqrt(chi / 6.0)
@@ -193,7 +209,6 @@ def _generate_offline_dataset(n_days: int = 756, seed: int = 2026) -> Tuple[List
         r = np.clip(r, -0.14, 0.14)
         returns[t] = r
 
-        # Mild GARCH-like volatility clustering
         std_r = np.clip(r / np.maximum(daily_vol, 1e-6), -4.0, 4.0)
         vol_state = 0.08 + 0.10 * (std_r ** 2) + 0.82 * vol_state
 
@@ -211,12 +226,121 @@ def _generate_offline_dataset(n_days: int = 756, seed: int = 2026) -> Tuple[List
     return dates, prices, returns
 
 
-# Singleton cached dataset (chronological, deterministic, offline-safe)
-_DATES, _PRICES, _RETURNS = _generate_offline_dataset()
+_CACHE_STATE: Dict[str, Any] = {
+    "mode": None,
+    "dates": None,
+    "prices": None,
+    "returns": None,
+    "meta": None,
+}
+
+
+def _active_mode() -> str:
+    return os.environ.get("CHRONOS_DATA_MODE", "real").strip().lower()
+
+
+def reset_market_data_cache(force_refresh: bool = False) -> Dict[str, Any]:
+    """Reload active market data (real cache/provider by default; sample only when explicitly selected)."""
+    mode = _active_mode()
+    if mode == "sample":
+        dates, prices, returns = _generate_offline_dataset()
+        meta = {
+            "is_synthetic": True,
+            "data_status": "Sample Workspace",
+            "provider": "Offline Calibrated Sample (Seed 2026)",
+            "provenance": "Offline calibrated multi-regime sample dataset (deterministic seed 2026; explicitly requested via CHRONOS_DATA_MODE=sample).",
+            "fetched_at": None,
+            "latest_observation_date": dates[-1],
+            "is_stale": False,
+            "coverage_note": f"{len(dates)} synthetic business days ({dates[0]} to {dates[-1]}). Not real market prices.",
+            "warnings": ["Running in explicit sample mode (CHRONOS_DATA_MODE=sample)."],
+            "notice": "SAMPLE WORKSPACE: Synthetic Student-t series generated offline for deterministic testing/demo only.",
+        }
+        _CACHE_STATE.update({"mode": mode, "dates": dates, "prices": prices, "returns": returns, "meta": meta})
+        return meta
+
+    allow_network = os.environ.get("CHRONOS_ALLOW_NETWORK_FETCH", "1").strip() != "0"
+    payload = load_or_refresh_market_data(ALL_SYMBOLS, force_refresh=force_refresh, allow_network=allow_network)
+    dates, prices, returns = payload_to_arrays(payload, ALL_SYMBOLS)
+    meta = {
+        "is_synthetic": False,
+        "data_status": payload.get("data_status") or "Latest Available Close",
+        "provider": payload.get("provider") or "Yahoo Finance Chart v8",
+        "provenance": payload.get("provenance") or "Real historical market data from Yahoo Finance Chart v8.",
+        "fetched_at": payload.get("fetched_at"),
+        "latest_observation_date": dates[-1],
+        "is_stale": bool(payload.get("is_stale", False)),
+        "coverage_note": payload.get("coverage_note") or f"{len(dates)} aligned trading days ({dates[0]} to {dates[-1]}).",
+        "warnings": list(payload.get("warnings") or []),
+        "notice": (
+            "REAL HISTORICAL MARKET DATA (EOD): Daily adjusted/close series via Yahoo Finance Chart v8. "
+            "Not real-time streaming quotes. Stress scenarios and network contagion remain hypothetical models."
+        ),
+    }
+    _CACHE_STATE.update({"mode": mode, "dates": dates, "prices": prices, "returns": returns, "meta": meta})
+    return meta
+
+
+def _ensure_loaded() -> None:
+    mode = _active_mode()
+    if _CACHE_STATE["mode"] != mode or _CACHE_STATE["dates"] is None:
+        reset_market_data_cache(force_refresh=False)
 
 
 def get_market_data() -> Tuple[List[str], Dict[str, np.ndarray], np.ndarray]:
-    return _DATES, _PRICES, _RETURNS
+    _ensure_loaded()
+    return _CACHE_STATE["dates"], _CACHE_STATE["prices"], _CACHE_STATE["returns"]
+
+
+def get_market_meta() -> Dict[str, Any]:
+    _ensure_loaded()
+    return dict(_CACHE_STATE["meta"])
+
+
+def get_market_status() -> Dict[str, Any]:
+    try:
+        dates, _, _ = get_market_data()
+        meta = get_market_meta()
+        return {
+            "data_status": meta["data_status"],
+            "is_synthetic": meta["is_synthetic"],
+            "is_stale": meta["is_stale"],
+            "provider": meta["provider"],
+            "fetched_at": meta["fetched_at"],
+            "start_date": dates[0],
+            "end_date": dates[-1],
+            "latest_observation_date": dates[-1],
+            "trading_days": len(dates),
+            "coverage_note": meta["coverage_note"],
+            "warnings": meta["warnings"],
+            "optional_providers": optional_provider_status(),
+        }
+    except MarketDataUnavailableError as exc:
+        return {
+            "data_status": "Data Unavailable",
+            "is_synthetic": False,
+            "is_stale": True,
+            "provider": "None (refresh failed)",
+            "fetched_at": None,
+            "start_date": None,
+            "end_date": None,
+            "latest_observation_date": None,
+            "trading_days": 0,
+            "coverage_note": "No cached real market data is currently available.",
+            "warnings": [str(exc)],
+            "optional_providers": optional_provider_status(),
+        }
+
+
+def get_latest_prices_inr() -> Dict[str, float]:
+    """Return latest available price per asset converted to INR (USD futures * latest USDINR)."""
+    _, prices, _ = get_market_data()
+    fx = float(prices["USDINR"][-1]) if "USDINR" in prices else 1.0
+    out: Dict[str, float] = {}
+    for a in ASSET_UNIVERSE:
+        raw = float(prices[a.symbol][-1])
+        out[a.symbol] = raw * fx if a.currency == "USD" else raw
+    return out
 
 
 def compute_drawdowns(price_series: np.ndarray) -> np.ndarray:
@@ -230,7 +354,6 @@ def compute_covariance(returns: np.ndarray, use_ledoit_wolf: bool = True) -> np.
         cov = lw.covariance_
     else:
         cov = np.cov(returns, rowvar=False)
-    # Symmetrize & enforce tiny PSD floor
     cov = 0.5 * (cov + cov.T)
     eigvals, eigvecs = np.linalg.eigh(cov)
     eigvals = np.maximum(eigvals, 1e-9)
@@ -239,6 +362,7 @@ def compute_covariance(returns: np.ndarray, use_ledoit_wolf: bool = True) -> np.
 
 def build_dataset_summary() -> DatasetSummary:
     dates, prices, returns = get_market_data()
+    meta = get_market_meta()
     cov_daily = compute_covariance(returns, use_ledoit_wolf=True)
     cov_annual = cov_daily * 252.0
     d = np.sqrt(np.diag(cov_annual))
@@ -256,9 +380,16 @@ def build_dataset_summary() -> DatasetSummary:
         latest[s] = round(float(prices[s][-1]), 2)
 
     return DatasetSummary(
-        provenance="Offline calibrated multi-regime sample dataset (deterministic seed 2026; stylized facts of Indian equities, commodities & FX)",
-        is_synthetic=True,
-        notice="SYNTHETIC SAMPLE DATA: Generated offline with fat-tailed Student-t volatility clustering and documented regime episodes for reproducible demo use without paid APIs.",
+        provenance=meta["provenance"],
+        is_synthetic=meta["is_synthetic"],
+        data_status=meta["data_status"],
+        provider=meta["provider"],
+        fetched_at=meta["fetched_at"],
+        latest_observation_date=meta["latest_observation_date"],
+        is_stale=meta["is_stale"],
+        coverage_note=meta["coverage_note"],
+        warnings=meta["warnings"],
+        notice=meta["notice"],
         start_date=dates[0],
         end_date=dates[-1],
         trading_days=len(dates),

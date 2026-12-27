@@ -24,5 +24,8 @@
       "database_name": "chronos-db",
       "database_id": "10e402c4-f293-4305-99c2-c676f6cd4f2c"
     }
-  ]
+  ],
+  "triggers": {
+    "crons": ["0 */6 * * *"]
+  }
 }

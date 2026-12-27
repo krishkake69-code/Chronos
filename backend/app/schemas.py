@@ -13,11 +13,20 @@ class AssetMeta(BaseModel):
     annual_mu_assumption: float
     annual_vol_assumption: float
     description: str
+    exchange_symbol: str = ""
+    corporate_action_note: str = ""
 
 
 class DatasetSummary(BaseModel):
     provenance: str
     is_synthetic: bool
+    data_status: str = "Historical Market Data"
+    provider: str = "Offline Sample"
+    fetched_at: Optional[str] = None
+    latest_observation_date: Optional[str] = None
+    is_stale: bool = False
+    coverage_note: str = ""
+    warnings: List[str] = Field(default_factory=list)
     notice: str
     start_date: str
     end_date: str
@@ -32,6 +41,38 @@ class DatasetSummary(BaseModel):
     correlation: List[List[float]]
     covariance_annual: List[List[float]]
     symbols: List[str]
+
+
+class MarketStatusResponse(BaseModel):
+    data_status: str
+    is_synthetic: bool
+    is_stale: bool
+    provider: str
+    fetched_at: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    latest_observation_date: Optional[str] = None
+    trading_days: int = 0
+    coverage_note: str = ""
+    warnings: List[str] = Field(default_factory=list)
+    optional_providers: Dict[str, bool] = Field(default_factory=dict)
+
+
+class HoldingInput(BaseModel):
+    symbol: str
+    mode: Literal["weight", "quantity"] = "weight"
+    weight: Optional[float] = Field(default=None, ge=0.0, le=1000.0)
+    quantity: Optional[float] = Field(default=None, ge=0.0, le=1e9)
+    avg_buy_price: Optional[float] = Field(default=None, gt=0.0, le=1e9)
+
+
+class WatchlistItem(BaseModel):
+    symbol: str
+    created_at: str
+
+
+class WatchlistAddRequest(BaseModel):
+    symbol: str = Field(min_length=1, max_length=24)
 
 
 class SimulationRequest(BaseModel):
@@ -219,7 +260,7 @@ class AnalystExplainResponse(BaseModel):
     suggested_actions: List[str]
 
 
-# --- Multi-User Auth & Personal Workspace Schemas (Q15 + Q16) ---
+# --- Multi-User Auth & Personal Workspace Schemas (Q15 + Q16 + Q17) ---
 
 class UserProfile(BaseModel):
     id: str
@@ -311,7 +352,10 @@ class UserPreferencesUpdate(BaseModel):
 class PortfolioCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     description: str = Field(default="", max_length=240)
+    base_currency: Literal["INR", "USD"] = "INR"
     weights: Optional[Dict[str, float]] = None
+    holdings: Optional[List[HoldingInput]] = None
+    source: Literal["user", "sample_import"] = "user"
     clone_sample: bool = False
     set_active: bool = True
 
@@ -319,7 +363,9 @@ class PortfolioCreateRequest(BaseModel):
 class PortfolioUpdateRequest(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=80)
     description: Optional[str] = Field(default=None, max_length=240)
+    base_currency: Optional[Literal["INR", "USD"]] = None
     weights: Optional[Dict[str, float]] = None
+    holdings: Optional[List[HoldingInput]] = None
     is_active: Optional[bool] = None
 
 
@@ -327,7 +373,10 @@ class SavedPortfolio(BaseModel):
     id: str
     name: str
     description: str
+    base_currency: str = "INR"
     weights: Dict[str, float]
+    holdings: List[HoldingInput] = Field(default_factory=list)
+    source: str = "user"
     is_active: bool
     created_at: str
     updated_at: str
@@ -388,5 +437,5 @@ class WorkspaceResponse(BaseModel):
     saved_scenarios: List[SavedScenario]
     simulation_history: List[SimulationHistoryItem]
     optimization_history: List[OptimizationHistoryItem] = Field(default_factory=list)
+    watchlists: List[WatchlistItem] = Field(default_factory=list)
     preferences: UserPreferences
-

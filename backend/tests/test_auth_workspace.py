@@ -252,3 +252,94 @@ def test_cross_user_isolation_and_rate_limiting(isolated_env, monkeypatch):
     rl = TestClient(app)
     statuses = [rl.post("/api/auth/login", json={"email": "nope@example.com", "password": "BadPassword1"}).status_code for _ in range(13)]
     assert 429 in statuses
+
+
+def test_q17_real_data_status_clean_workspace_holdings_and_distinct_risk(isolated_env, monkeypatch):
+    from app import data as data_mod
+    from app import market_data as mkt_mod
+
+    # Ensure real market data endpoint reports genuine data (never silent synthetic)
+    monkeypatch.setenv("CHRONOS_DATA_MODE", "real")
+    monkeypatch.setenv("CHRONOS_ALLOW_NETWORK_FETCH", "0")
+    data_mod.reset_market_data_cache()
+    client = TestClient(app)
+    st = client.get("/api/market/status")
+    assert st.status_code == 200
+    st_json = st.json()
+    assert st_json["is_synthetic"] is False
+    assert st_json["trading_days"] >= 200
+    assert "Yahoo" in st_json["provider"]
+
+    # When cache missing & network disabled -> honest Data Unavailable (NOT synthetic)
+    monkeypatch.setattr(mkt_mod, "read_cache_file", lambda path=None: None)
+    data_mod._CACHE_STATE["dates"] = None
+    unavail = client.get("/api/market/status").json()
+    assert unavail["data_status"] == "Data Unavailable"
+    assert unavail["is_synthetic"] is False
+    assert client.get("/api/data/summary").status_code == 503
+
+    # Restore real cache
+    monkeypatch.undo()
+    monkeypatch.setenv("CHRONOS_DB_PATH", isolated_env)
+    monkeypatch.setenv("CHRONOS_DATA_MODE", "real")
+    monkeypatch.setenv("CHRONOS_ALLOW_NETWORK_FETCH", "0")
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "test-client-id.apps.googleusercontent.com")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "test-client-secret-value")
+    monkeypatch.setenv("GOOGLE_REDIRECT_URI", "http://testserver/api/auth/google/callback")
+    monkeypatch.setenv("FRONTEND_URL", "http://localhost:5173")
+    monkeypatch.setenv("COOKIE_SECURE", "false")
+    data_mod.reset_market_data_cache()
+
+    priv, jwks = _make_rsa_keypair_and_jwks()
+    ua = TestClient(app)
+    ub = TestClient(app)
+    _sign_in_as_google(ua, monkeypatch, priv, jwks, "q17-a", "qa@example.com", "Quant A")
+    _sign_in_as_google(ub, monkeypatch, priv, jwks, "q17-b", "qb@example.com", "Quant B")
+    csrf_a = ua.get("/api/auth/status").json()["csrf_token"]
+    csrf_b = ub.get("/api/auth/status").json()["csrf_token"]
+
+    # New users start with 0 portfolios and empty watchlist
+    ws_a0 = ua.get("/api/workspace").json()
+    assert ws_a0["portfolios"] == [] and ws_a0["watchlists"] == []
+
+    # User A: Banking-heavy quantity portfolio
+    pa = ua.post("/api/workspace/portfolios", json={
+        "name": "Banks Heavy",
+        "base_currency": "INR",
+        "holdings": [
+            {"symbol": "HDFCBANK", "mode": "quantity", "quantity": 100, "avg_buy_price": 800},
+            {"symbol": "SBIN", "mode": "quantity", "quantity": 50},
+        ],
+    }, headers={"X-CSRF-Token": csrf_a})
+    assert pa.status_code == 201
+    pa_w = pa.json()["weights"]
+    assert pa_w["HDFCBANK"] > 0 and pa_w["SBIN"] > 0 and pa_w["GOLD"] == 0
+
+    # User B: IT + Gold weight-only portfolio
+    pb = ub.post("/api/workspace/portfolios", json={
+        "name": "IT & Gold",
+        "base_currency": "INR",
+        "holdings": [
+            {"symbol": "TCS", "mode": "weight", "weight": 50},
+            {"symbol": "GOLD", "mode": "weight", "weight": 50},
+        ],
+    }, headers={"X-CSRF-Token": csrf_b})
+    assert pb.status_code == 201
+    pb_w = pb.json()["weights"]
+    assert abs(pb_w["TCS"] - 0.5) < 0.01 and abs(pb_w["GOLD"] - 0.5) < 0.01
+
+    # Risk calculations MUST differ for User A vs User B
+    sim_a = ua.post("/api/simulate", json={"weights": pa_w, "n_paths": 1000, "horizon_days": 126, "model": "student_t", "seed": 42}).json()
+    sim_b = ub.post("/api/simulate", json={"weights": pb_w, "n_paths": 1000, "horizon_days": 126, "model": "student_t", "seed": 42}).json()
+    assert sim_a["var_95"] != sim_b["var_95"]
+
+    sc_a = ua.post("/api/scenarios/run", json={"scenario_id": "banking_crisis", "weights": pa_w}).json()
+    sc_b = ub.post("/api/scenarios/run", json={"scenario_id": "banking_crisis", "weights": pb_w}).json()
+    assert sc_a["portfolio_total_pct"] < sc_b["portfolio_total_pct"]
+
+    # Watchlist isolation
+    assert ua.post("/api/workspace/watchlist", json={"symbol": "TATAMOTORS"}, headers={"X-CSRF-Token": csrf_a}).status_code == 201
+    assert [w["symbol"] for w in ua.get("/api/workspace").json()["watchlists"]] == ["TATAMOTORS"]
+    assert ub.get("/api/workspace").json()["watchlists"] == []
+    assert ua.delete("/api/workspace/watchlist/TATAMOTORS", headers={"X-CSRF-Token": csrf_a}).status_code == 200
+    assert ua.get("/api/workspace").json()["watchlists"] == []

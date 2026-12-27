@@ -31,8 +31,17 @@ from .auth import (
     verify_password,
 )
 from .backtest import run_backtest
-from .data import ALL_SYMBOLS, build_dataset_summary, default_weights
+from .data import (
+    ALL_SYMBOLS,
+    build_dataset_summary,
+    default_weights,
+    get_latest_prices_inr,
+    get_market_status,
+    reset_market_data_cache,
+)
+from .market_data import MarketDataUnavailableError
 from .db import (
+    add_watchlist_item,
     check_rate_limit,
     consume_auth_token,
     consume_oauth_state,
@@ -61,6 +70,7 @@ from .db import (
     link_google_identity,
     list_runs,
     mark_email_verified,
+    remove_watchlist_item,
     save_run,
     set_user_password,
     update_onboarding_status,
@@ -83,8 +93,10 @@ from .schemas import (
     DatasetSummary,
     DeleteAccountRequest,
     ForgotPasswordRequest,
+    HoldingInput,
     LinkGoogleRequest,
     LoginRequest,
+    MarketStatusResponse,
     OnboardingUpdateRequest,
     OptimizationHistoryCreateRequest,
     OptimizationHistoryItem,
@@ -107,6 +119,8 @@ from .schemas import (
     UserPreferences,
     UserPreferencesUpdate,
     VerifyEmailRequest,
+    WatchlistAddRequest,
+    WatchlistItem,
     WorkspaceResponse,
 )
 from .simulation import run_simulation
@@ -165,6 +179,64 @@ def _validate_and_normalize_weights(raw: Dict[str, float]) -> Dict[str, float]:
     return {s: round(filtered.get(s, 0.0) / total, 6) for s in ALL_SYMBOLS}
 
 
+def _resolve_holdings_and_weights(
+    holdings: Optional[list[HoldingInput]],
+    raw_weights: Optional[Dict[str, float]],
+    clone_sample: bool = False,
+) -> tuple[list[Dict[str, object]], Dict[str, float]]:
+    allowed = set(ALL_SYMBOLS)
+    if clone_sample:
+        dw = default_weights()
+        return [{"symbol": s, "mode": "weight", "weight": w} for s, w in dw.items() if w > 0], dw
+
+    if holdings:
+        clean_holdings: list[Dict[str, object]] = []
+        qty_values: Dict[str, float] = {}
+        w_values: Dict[str, float] = {}
+        has_qty = any(h.mode == "quantity" and (h.quantity or 0) > 0 for h in holdings)
+        prices_inr = get_latest_prices_inr() if has_qty else {}
+
+        for h in holdings:
+            if h.symbol not in allowed:
+                raise HTTPException(status_code=400, detail=f"Unknown asset symbol: {h.symbol}")
+            if h.mode == "quantity":
+                qty = float(h.quantity or 0.0)
+                if qty <= 0:
+                    continue
+                px = float(prices_inr.get(h.symbol, 0.0))
+                if px <= 0:
+                    raise HTTPException(status_code=503, detail=f"Real market price unavailable for {h.symbol} to value quantity holding.")
+                qty_values[h.symbol] = qty_values.get(h.symbol, 0.0) + qty * px
+                clean_holdings.append({
+                    "symbol": h.symbol,
+                    "mode": "quantity",
+                    "quantity": round(qty, 6),
+                    **({"avg_buy_price": round(float(h.avg_buy_price), 4)} if h.avg_buy_price else {}),
+                })
+            else:
+                wt = float(h.weight or 0.0)
+                if wt <= 0:
+                    continue
+                w_values[h.symbol] = w_values.get(h.symbol, 0.0) + wt
+                clean_holdings.append({"symbol": h.symbol, "mode": "weight", "weight": round(wt, 6)})
+
+        combined = qty_values if has_qty and qty_values else w_values
+        if not combined:
+            raise HTTPException(status_code=400, detail="Add at least one holding with a positive quantity or weight.")
+        tot_val = sum(combined.values())
+        if tot_val <= 0:
+            raise HTTPException(status_code=400, detail="Holdings must sum to a positive value.")
+        scaled = {k: v / tot_val for k, v in combined.items()}
+        return clean_holdings, _validate_and_normalize_weights(scaled)
+
+    if raw_weights:
+        norm = _validate_and_normalize_weights(raw_weights)
+        clean_holdings = [{"symbol": s, "mode": "weight", "weight": w} for s, w in norm.items() if w > 0]
+        return clean_holdings, norm
+
+    raise HTTPException(status_code=400, detail="Provide at least one asset holding or allocation weight.")
+
+
 # --- Public Health & Quantitative Research Endpoints ---
 
 @app.get("/api/health")
@@ -178,9 +250,28 @@ def health():
     }
 
 
+@app.get("/api/market/status", response_model=MarketStatusResponse)
+def market_status():
+    return get_market_status()
+
+
+@app.post("/api/market/refresh", response_model=MarketStatusResponse)
+def market_refresh(request: Request, auth_data: dict = Depends(require_authenticated_session)):
+    require_csrf(request, auth_data)
+    _enforce_rate_limit(request, "market_refresh", limit=4, window_seconds=300)
+    try:
+        reset_market_data_cache(force_refresh=True)
+    except MarketDataUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=f"Market data refresh failed: {exc}") from exc
+    return get_market_status()
+
+
 @app.get("/api/data/summary", response_model=DatasetSummary)
 def data_summary():
-    return build_dataset_summary()
+    try:
+        return build_dataset_summary()
+    except MarketDataUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=f"Data Unavailable: {exc}") from exc
 
 
 @app.get("/api/portfolio/default")
@@ -594,13 +685,20 @@ def workspace_create_portfolio(
     auth_data: dict = Depends(require_authenticated_session),
 ):
     require_csrf(request, auth_data)
-    weights = default_weights() if (req.clone_sample or not req.weights) else _validate_and_normalize_weights(req.weights)
+    try:
+        holdings, weights = _resolve_holdings_and_weights(req.holdings, req.weights, clone_sample=req.clone_sample)
+    except MarketDataUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    source = "sample_import" if req.clone_sample else req.source
     try:
         return create_portfolio(
             user_id=auth_data["user"]["id"],
             name=req.name,
             description=req.description,
+            base_currency=req.base_currency,
             weights=weights,
+            holdings=holdings,
+            source=source,
             set_active=req.set_active,
         )
     except ValueError as exc:
@@ -615,13 +713,23 @@ def workspace_update_portfolio(
     auth_data: dict = Depends(require_authenticated_session),
 ):
     require_csrf(request, auth_data)
-    norm_weights = _validate_and_normalize_weights(req.weights) if req.weights is not None else None
+    norm_weights = None
+    clean_holdings = None
+    try:
+        if req.holdings is not None:
+            clean_holdings, norm_weights = _resolve_holdings_and_weights(req.holdings, None, clone_sample=False)
+        elif req.weights is not None:
+            clean_holdings, norm_weights = _resolve_holdings_and_weights(None, req.weights, clone_sample=False)
+    except MarketDataUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     updated = update_portfolio(
         user_id=auth_data["user"]["id"],
         portfolio_id=portfolio_id,
         name=req.name,
         description=req.description,
+        base_currency=req.base_currency,
         weights=norm_weights,
+        holdings=clean_holdings,
         is_active=req.is_active,
     )
     if not updated:
@@ -719,6 +827,30 @@ def workspace_save_optimization(
         constraints=req.constraints,
         summary=req.summary,
     )
+
+
+@app.post("/api/workspace/watchlist", response_model=WatchlistItem, status_code=201)
+def workspace_add_watchlist(
+    req: WatchlistAddRequest,
+    request: Request,
+    auth_data: dict = Depends(require_authenticated_session),
+):
+    require_csrf(request, auth_data)
+    sym = req.symbol.strip().upper()
+    if sym not in set(ALL_SYMBOLS):
+        raise HTTPException(status_code=400, detail=f"Unknown asset symbol: {sym}")
+    return add_watchlist_item(auth_data["user"]["id"], sym)
+
+
+@app.delete("/api/workspace/watchlist/{symbol}")
+def workspace_remove_watchlist(
+    symbol: str,
+    request: Request,
+    auth_data: dict = Depends(require_authenticated_session),
+):
+    require_csrf(request, auth_data)
+    remove_watchlist_item(auth_data["user"]["id"], symbol)
+    return {"ok": True}
 
 
 @app.patch("/api/workspace/preferences", response_model=UserPreferences)

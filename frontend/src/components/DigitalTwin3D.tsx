@@ -11,6 +11,7 @@ interface Props {
   selectedSymbol: string | null
   onSelect: (symbol: string) => void
   fullViewport?: boolean
+  universeMode?: 'market' | 'my'
 }
 
 type CameraPreset = 'universe' | 'sector' | 'asset'
@@ -51,6 +52,7 @@ export function DigitalTwin3D({
   selectedSymbol,
   onSelect,
   fullViewport = false,
+  universeMode = 'market',
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -311,10 +313,12 @@ export function DigitalTwin3D({
       const projected = visibleAssets
         .map(a => {
           const p = nodeMap[a.symbol]
-          const wt = weights[a.symbol] ?? 0.03
-          const base = isNarrow ? 7.5 + Math.sqrt(wt) * 26 : 9 + Math.sqrt(wt) * 34
+          const wt = weights[a.symbol] ?? 0
+          const isOwned = wt > 0.001
+          const sizeWt = universeMode === 'my' ? (isOwned ? wt : 0.012) : (wt || 0.03)
+          const base = isNarrow ? 7.5 + Math.sqrt(sizeWt) * 26 : 9 + Math.sqrt(sizeWt) * 34
           const r = base * Math.min(1.18, p.persp * 0.9)
-          return { asset: a, ...p, r }
+          return { asset: a, ...p, r, isOwned }
         })
         .sort((a, b) => a.z - b.z)
 
@@ -326,8 +330,9 @@ export function DigitalTwin3D({
         const isSel = selectedSymbol === sym
         const isHov = hoveredSymbol === sym
         const inFocus = !connectedSet || connectedSet.has(sym)
+        const myDim = universeMode === 'my' && !n.isOwned && !isSel && !isHov
         // Improved contrast for inactive nodes (readable on mobile)
-        const alpha = inFocus ? 1 : 0.44
+        const alpha = myDim ? 0.34 : inFocus ? 1 : 0.44
 
         const col = imp <= -3.5 ? '#FF657C' : imp > 1.2 ? '#42D6A4' : isSel ? '#D8B77A' : '#E8DCC4'
         ctx.globalAlpha = alpha
@@ -353,9 +358,11 @@ export function DigitalTwin3D({
         ctx.arc(n.x, n.y, n.r + (isHov ? 1.8 : 0), 0, Math.PI * 2)
         ctx.fillStyle = grad
         ctx.fill()
-        ctx.strokeStyle = isSel ? '#D8B77A' : 'rgba(245, 241, 232, 0.42)'
+        ctx.strokeStyle = isSel ? '#D8B77A' : myDim ? 'rgba(245, 241, 232, 0.25)' : 'rgba(245, 241, 232, 0.42)'
         ctx.lineWidth = isSel ? 2.1 : 0.9
+        if (myDim) ctx.setLineDash([2, 2])
         ctx.stroke()
+        ctx.setLineDash([])
 
         // High-contrast label with subtle dark halo
         const showLabel = !isNarrow || inFocus || n.z > -0.25 || isSel
@@ -390,7 +397,7 @@ export function DigitalTwin3D({
       document.removeEventListener('visibilitychange', onVis)
       ro.disconnect()
     }
-  }, [assets, edges, weights, scenario, contagionStep, selectedSymbol, hoveredSymbol, connectedSet, sectorFilter, edgeFilter, paused, mode2D, dust, cameraPreset])
+  }, [assets, edges, weights, scenario, contagionStep, selectedSymbol, hoveredSymbol, connectedSet, sectorFilter, edgeFilter, paused, mode2D, dust, cameraPreset, universeMode])
 
   const hitTest = (clientX: number, clientY: number, el: HTMLCanvasElement) => {
     const rect = el.getBoundingClientRect()

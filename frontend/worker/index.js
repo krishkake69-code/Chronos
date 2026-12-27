@@ -13,6 +13,205 @@ const MAX_SCENARIOS = 50
 const MAX_SIMULATIONS = 100
 const MAX_OPTIMIZATIONS = 50
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
+const MARKET_CACHE_KEY = 'real_3y'
+const MARKET_STALE_MS = 6 * 60 * 60 * 1000
+const MARKET_USER_AGENT = 'Mozilla/5.0 (compatible; CHRONOS-Research/1.7; +https://chronos.krishkake69.workers.dev)'
+
+const INSTRUMENTS = [
+  { symbol: 'HDFCBANK', exchange_symbol: 'HDFCBANK.NS', name: 'HDFC Bank', sector: 'Banking', asset_class: 'bank', currency: 'INR', default_weight: 0.14, annual_mu_assumption: 0.135, annual_vol_assumption: 0.22, description: 'Largest private sector lender; sensitive to rates and credit cycles.' },
+  { symbol: 'ICICIBANK', exchange_symbol: 'ICICIBANK.NS', name: 'ICICI Bank', sector: 'Banking', asset_class: 'bank', currency: 'INR', default_weight: 0.11, annual_mu_assumption: 0.155, annual_vol_assumption: 0.24, description: 'Diversified corporate and retail bank with high beta to domestic credit.' },
+  { symbol: 'SBIN', exchange_symbol: 'SBIN.NS', name: 'State Bank of India', sector: 'Banking', asset_class: 'bank', currency: 'INR', default_weight: 0.07, annual_mu_assumption: 0.14, annual_vol_assumption: 0.28, description: 'Sovereign-backed lender sensitive to gilt yields and NPA stress.' },
+  { symbol: 'RELIANCE', exchange_symbol: 'RELIANCE.NS', name: 'Reliance Industries', sector: 'Energy', asset_class: 'equity', currency: 'INR', default_weight: 0.12, annual_mu_assumption: 0.145, annual_vol_assumption: 0.23, description: 'Refining, telecom, and retail conglomerate; linked to crude margins.' },
+  { symbol: 'ONGC', exchange_symbol: 'ONGC.NS', name: 'ONGC', sector: 'Energy', asset_class: 'equity', currency: 'INR', default_weight: 0.05, annual_mu_assumption: 0.11, annual_vol_assumption: 0.29, description: 'Upstream crude producer; benefits moderately from higher Brent prices.' },
+  { symbol: 'TCS', exchange_symbol: 'TCS.NS', name: 'Tata Consultancy Services', sector: 'IT', asset_class: 'equity', currency: 'INR', default_weight: 0.12, annual_mu_assumption: 0.125, annual_vol_assumption: 0.21, description: 'Global IT exporter; benefits from INR depreciation, hurt by US tech slowdown.' },
+  { symbol: 'INFY', exchange_symbol: 'INFY.NS', name: 'Infosys', sector: 'IT', asset_class: 'equity', currency: 'INR', default_weight: 0.08, annual_mu_assumption: 0.13, annual_vol_assumption: 0.24, description: 'IT services leader with high sensitivity to global enterprise budgets.' },
+  { symbol: 'ITC', exchange_symbol: 'ITC.NS', name: 'ITC Ltd', sector: 'Consumer', asset_class: 'equity', currency: 'INR', default_weight: 0.08, annual_mu_assumption: 0.115, annual_vol_assumption: 0.17, description: 'Defensive FMCG and consumer staple holding.' },
+  { symbol: 'TATAMOTORS', exchange_symbol: 'TMPV.NS', name: 'Tata Motors PV', sector: 'Auto', asset_class: 'equity', currency: 'INR', default_weight: 0.06, annual_mu_assumption: 0.16, annual_vol_assumption: 0.33, corporate_action_note: 'Post-demerger Tata Motors Passenger Vehicles Ltd (NSE: TMPV.NS); legacy TATAMOTORS.NS returns 404/delisted.', description: 'Cyclical automaker (post-demerger NSE: TMPV.NS) exposed to rates, crude, and global demand.' },
+  { symbol: 'NIFTY50', exchange_symbol: '^NSEI', name: 'NIFTY 50 Index', sector: 'Index', asset_class: 'index', currency: 'INR', default_weight: 0.07, annual_mu_assumption: 0.125, annual_vol_assumption: 0.16, description: 'Broad Indian large-cap equity benchmark.' },
+  { symbol: 'GOLD', exchange_symbol: 'GC=F', name: 'Gold (COMEX Futures)', sector: 'Commodity', asset_class: 'commodity', currency: 'USD', default_weight: 0.06, annual_mu_assumption: 0.095, annual_vol_assumption: 0.14, corporate_action_note: 'COMEX Gold Futures proxy quoted in USD/oz; converted via USD/INR for INR valuation.', description: 'Safe-haven gold proxy (USD/oz); converted via USD/INR for INR valuation.' },
+  { symbol: 'BRENT', exchange_symbol: 'BZ=F', name: 'Brent Crude Futures', sector: 'Commodity', asset_class: 'commodity', currency: 'USD', default_weight: 0.02, annual_mu_assumption: 0.06, annual_vol_assumption: 0.34, corporate_action_note: 'ICE Brent Crude Futures proxy quoted in USD/bbl; converted via USD/INR for INR valuation.', description: 'Global crude benchmark (USD/bbl); major macro risk factor for Indian inflation.' },
+  { symbol: 'USDINR', exchange_symbol: 'INR=X', name: 'USD / INR FX', sector: 'FX', asset_class: 'fx', currency: 'INR', default_weight: 0.02, annual_mu_assumption: 0.032, annual_vol_assumption: 0.065, description: 'Dollar-rupee exchange rate; rises when INR depreciates.' },
+]
+const ALLOWED_SYMBOLS = new Set(INSTRUMENTS.map(i => i.symbol))
+
+async function fetchYahooSeries(exchangeSymbol, range = '3y') {
+  const res = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(exchangeSymbol)}?range=${range}&interval=1d&events=div,splits`, {
+    headers: { 'User-Agent': MARKET_USER_AGENT },
+  })
+  if (!res.ok) throw new Error(`Yahoo HTTP ${res.status} for ${exchangeSymbol}`)
+  const data = await res.json()
+  const r = data?.chart?.result?.[0]
+  if (!r || !Array.isArray(r.timestamp)) throw new Error(`Empty chart for ${exchangeSymbol}`)
+  const adj = r.indicators?.adjclose?.[0]?.adjclose || []
+  const cls = r.indicators?.quote?.[0]?.close || []
+  const out = {}
+  for (let i = 0; i < r.timestamp.length; i++) {
+    const ts = r.timestamp[i]
+    const raw = adj[i] != null ? adj[i] : cls[i]
+    if (ts == null || raw == null) continue
+    const v = Number(raw)
+    if (!Number.isFinite(v) || v <= 0) continue
+    const d = new Date(ts * 1000).toISOString().slice(0, 10)
+    out[d] = Number(v.toFixed(4))
+  }
+  if (Object.keys(out).length < 60) throw new Error(`Too few points for ${exchangeSymbol}`)
+  return out
+}
+
+async function fetchAndCacheMarketData(db) {
+  const rawSeries = {}
+  for (const inst of INSTRUMENTS) {
+    rawSeries[inst.symbol] = await fetchYahooSeries(inst.exchange_symbol, '3y')
+  }
+  const calendar = Object.keys(rawSeries.NIFTY50).sort()
+  const warnings = []
+  const filled = {}
+  for (const inst of INSTRUMENTS) {
+    const src = rawSeries[inst.symbol]
+    const sDates = Object.keys(src).sort()
+    let idx = 0, lastVal = null, lastMs = 0, ff = 0
+    const arr = []
+    for (const dStr of calendar) {
+      const dMs = Date.parse(dStr)
+      while (idx < sDates.length && sDates[idx] <= dStr) {
+        lastVal = src[sDates[idx]]
+        lastMs = Date.parse(sDates[idx])
+        idx++
+      }
+      if (src[dStr] != null) arr.push(src[dStr])
+      else if (lastVal != null && (dMs - lastMs) / 86400000 <= 8) { arr.push(lastVal); ff++ }
+      else arr.push(null)
+    }
+    filled[inst.symbol] = arr
+    if (ff > 0) warnings.push(`${inst.symbol}: forward-filled ${ff} non-overlapping holiday/missing trading day(s).`)
+  }
+  const dates = []
+  const prices = Object.fromEntries(INSTRUMENTS.map(i => [i.symbol, []]))
+  for (let i = 0; i < calendar.length; i++) {
+    if (INSTRUMENTS.every(inst => filled[inst.symbol][i] != null && filled[inst.symbol][i] > 0)) {
+      dates.push(calendar[i])
+      for (const inst of INSTRUMENTS) prices[inst.symbol].push(filled[inst.symbol][i])
+    }
+  }
+  if (dates.length < 60) throw new Error('Aligned market history too short')
+  const fetchedAt = new Date().toISOString()
+  const latestObs = dates[dates.length - 1]
+  const payload = {
+    schema_version: 1,
+    is_synthetic: false,
+    data_status: 'Latest Available Close',
+    provider: 'Yahoo Finance Chart v8',
+    provenance: 'Real daily adjusted/close historical market data sourced from Yahoo Finance Chart v8 (NSE equities, NIFTY 50, COMEX Gold, ICE Brent, USD/INR).',
+    fetched_at: fetchedAt,
+    start_date: dates[0],
+    end_date: latestObs,
+    latest_observation_date: latestObs,
+    trading_days: dates.length,
+    coverage_note: `${dates.length} aligned NSE trading days (${dates[0]} to ${latestObs}). GOLD (GC=F) and BRENT (BZ=F) are USD futures proxies; TATAMOTORS tracks post-demerger TMPV.NS.`,
+    warnings,
+    symbols: INSTRUMENTS.map(i => i.symbol),
+    dates,
+    prices,
+  }
+  if (db) {
+    await db.prepare(
+      'INSERT INTO market_data_cache (cache_key, provider, data_status, latest_observation_date, fetched_at, payload_json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET provider=excluded.provider, data_status=excluded.data_status, latest_observation_date=excluded.latest_observation_date, fetched_at=excluded.fetched_at, payload_json=excluded.payload_json'
+    ).bind(MARKET_CACHE_KEY, payload.provider, payload.data_status, latestObs, fetchedAt, JSON.stringify(payload)).run().catch(() => null)
+  }
+  return payload
+}
+
+async function readMarketCache(db) {
+  if (!db) return null
+  try {
+    const row = await db.prepare('SELECT * FROM market_data_cache WHERE cache_key = ?').bind(MARKET_CACHE_KEY).first()
+    if (!row) return null
+    const payload = JSON.parse(row.payload_json)
+    const ageMs = Date.now() - Date.parse(row.fetched_at || 0)
+    const isStale = !Number.isFinite(ageMs) || ageMs > MARKET_STALE_MS
+    return { ...payload, is_stale: isStale, data_status: isStale ? 'Cached Market Data' : (row.data_status || 'Latest Available Close') }
+  } catch {
+    return null
+  }
+}
+
+function summarizeMarketPayload(payload) {
+  const symbols = INSTRUMENTS.map(i => i.symbol)
+  const rawDates = payload.dates
+  const nRaw = rawDates.length
+  const dates = rawDates.slice(1)
+  const n = dates.length
+  const prices = {}
+  const rets = symbols.map(() => new Array(n))
+  const latest_prices = {}
+  const annual_return = {}
+  const annual_vol = {}
+  const max_drawdown = {}
+  for (let s = 0; s < symbols.length; s++) {
+    const sym = symbols[s]
+    const rawP = payload.prices[sym]
+    prices[sym] = rawP.slice(1)
+    latest_prices[sym] = Number(rawP[nRaw - 1].toFixed(2))
+    let sum = 0, peak = rawP[1], mdd = 0
+    for (let t = 0; t < n; t++) {
+      const r = Math.log(rawP[t + 1] / rawP[t])
+      rets[s][t] = r
+      sum += r
+      if (rawP[t + 1] > peak) peak = rawP[t + 1]
+      const dd = (rawP[t + 1] - peak) / peak
+      if (dd < mdd) mdd = dd
+    }
+    const mean = sum / n
+    let vSum = 0
+    for (let t = 0; t < n; t++) { const d = rets[s][t] - mean; vSum += d * d }
+    annual_return[sym] = Number((mean * 252).toFixed(5))
+    annual_vol[sym] = Number((Math.sqrt((vSum / Math.max(1, n - 1)) * 252)).toFixed(5))
+    max_drawdown[sym] = Number(mdd.toFixed(5))
+  }
+  const m = symbols.length
+  const covariance_annual = Array.from({ length: m }, () => Array(m).fill(0))
+  const correlation = Array.from({ length: m }, () => Array(m).fill(0))
+  const means = rets.map(arr => arr.reduce((a, b) => a + b, 0) / n)
+  for (let i = 0; i < m; i++) {
+    for (let j = i; j < m; j++) {
+      let c = 0
+      for (let t = 0; t < n; t++) c += (rets[i][t] - means[i]) * (rets[j][t] - means[j])
+      const covAnn = (c / Math.max(1, n - 1)) * 252
+      covariance_annual[i][j] = covariance_annual[j][i] = Number(covAnn.toFixed(6))
+    }
+  }
+  for (let i = 0; i < m; i++) {
+    for (let j = 0; j < m; j++) {
+      const denom = Math.sqrt(Math.max(1e-12, covariance_annual[i][i] * covariance_annual[j][j]))
+      correlation[i][j] = Number((covariance_annual[i][j] / denom).toFixed(4))
+    }
+  }
+  return {
+    provenance: payload.provenance,
+    is_synthetic: false,
+    data_status: payload.data_status || 'Latest Available Close',
+    provider: payload.provider || 'Yahoo Finance Chart v8',
+    fetched_at: payload.fetched_at,
+    latest_observation_date: dates[dates.length - 1],
+    is_stale: Boolean(payload.is_stale),
+    coverage_note: payload.coverage_note,
+    warnings: payload.warnings || [],
+    notice: 'REAL HISTORICAL MARKET DATA (EOD): Daily adjusted/close series via Yahoo Finance Chart v8. Not real-time streaming quotes. Stress scenarios remain hypothetical.',
+    start_date: dates[0],
+    end_date: dates[dates.length - 1],
+    trading_days: dates.length,
+    assets: INSTRUMENTS.map(i => ({ ...i, corporate_action_note: i.corporate_action_note || '' })),
+    dates,
+    prices,
+    latest_prices,
+    annual_return,
+    annual_vol,
+    max_drawdown,
+    correlation,
+    covariance_annual,
+    symbols,
+  }
+}
 
 let jwksCache = { keys: null, fetchedAt: 0 }
 
@@ -265,18 +464,27 @@ function checkCsrf(req, auth) {
 }
 
 async function getWorkspace(db, userId) {
-  const [pRes, sRes, hRes, oRes, pref] = await Promise.all([
+  const [pRes, sRes, hRes, oRes, wRes, pref] = await Promise.all([
     db.prepare('SELECT * FROM portfolios WHERE user_id = ? ORDER BY is_active DESC, updated_at DESC').bind(userId).all(),
     db.prepare('SELECT * FROM saved_scenarios WHERE user_id = ? ORDER BY created_at DESC LIMIT ?').bind(userId, MAX_SCENARIOS).all(),
     db.prepare('SELECT * FROM simulation_history WHERE user_id = ? ORDER BY created_at DESC LIMIT ?').bind(userId, MAX_SIMULATIONS).all(),
     db.prepare('SELECT * FROM optimization_history WHERE user_id = ? ORDER BY created_at DESC LIMIT ?').bind(userId, MAX_OPTIMIZATIONS).all().catch(() => ({ results: [] })),
+    db.prepare('SELECT symbol, created_at FROM watchlists WHERE user_id = ? ORDER BY created_at DESC').bind(userId).all().catch(() => ({ results: [] })),
     db.prepare('SELECT * FROM user_preferences WHERE user_id = ?').bind(userId).first(),
   ])
   return {
-    portfolios: (pRes.results || []).map(r => ({
-      id: r.id, name: r.name, description: r.description, weights: JSON.parse(r.weights_json),
-      is_active: Boolean(r.is_active), created_at: r.created_at, updated_at: r.updated_at,
-    })),
+    portfolios: (pRes.results || []).map(r => {
+      let holdings = []
+      try { holdings = r.holdings_json ? JSON.parse(r.holdings_json) : [] } catch { holdings = [] }
+      return {
+        id: r.id, name: r.name, description: r.description,
+        base_currency: r.base_currency || 'INR',
+        weights: JSON.parse(r.weights_json),
+        holdings: Array.isArray(holdings) ? holdings : [],
+        source: r.source || 'user',
+        is_active: Boolean(r.is_active), created_at: r.created_at, updated_at: r.updated_at,
+      }
+    }),
     saved_scenarios: (sRes.results || []).map(r => ({
       id: r.id, name: r.name, scenario_id: r.scenario_id, shocks: JSON.parse(r.shocks_json),
       last_result: r.last_result_json ? JSON.parse(r.last_result_json) : null, created_at: r.created_at,
@@ -289,6 +497,7 @@ async function getWorkspace(db, userId) {
       id: r.id, portfolio_name: r.portfolio_name, constraints: JSON.parse(r.constraints_json),
       summary: JSON.parse(r.summary_json), created_at: r.created_at,
     })),
+    watchlists: (wRes.results || []).map(r => ({ symbol: r.symbol, created_at: r.created_at })),
     preferences: pref
       ? { default_model: pref.default_model, default_horizon: pref.default_horizon, last_module: pref.last_module, updated_at: pref.updated_at }
       : { default_model: 'student_t', default_horizon: 252, last_module: 'overview', updated_at: new Date().toISOString() },
@@ -304,6 +513,73 @@ export default {
     const frontendUrl = (env.FRONTEND_URL || url.origin).replace(/\/$/, '')
 
     if (!path.startsWith('/api/')) return env.ASSETS.fetch(request)
+
+    // --- Real Market Data Endpoints (D1-cached, NEVER silent synthetic fallback) ---
+    if (path === '/api/market/status' && request.method === 'GET') {
+      const cached = await readMarketCache(env.DB)
+      if (cached) {
+        return json({
+          data_status: cached.data_status,
+          is_synthetic: false,
+          is_stale: cached.is_stale,
+          provider: cached.provider,
+          fetched_at: cached.fetched_at,
+          start_date: cached.start_date,
+          end_date: cached.end_date,
+          latest_observation_date: cached.latest_observation_date,
+          trading_days: cached.trading_days,
+          coverage_note: cached.coverage_note,
+          warnings: cached.warnings || [],
+          optional_providers: { yahoo_chart_v8: true, frankfurter_fx: true, alpha_vantage: Boolean(env.ALPHA_VANTAGE_API_KEY), twelve_data: Boolean(env.TWELVE_DATA_API_KEY) },
+        })
+      }
+      return json({
+        data_status: 'Data Unavailable',
+        is_synthetic: false,
+        is_stale: true,
+        provider: 'Yahoo Finance Chart v8 (awaiting initial cache)',
+        fetched_at: null,
+        trading_days: 0,
+        coverage_note: 'No D1 market cache stored yet.',
+        warnings: [],
+        optional_providers: { yahoo_chart_v8: true, frankfurter_fx: true, alpha_vantage: Boolean(env.ALPHA_VANTAGE_API_KEY), twelve_data: Boolean(env.TWELVE_DATA_API_KEY) },
+      })
+    }
+
+    if (path === '/api/market/data' && request.method === 'GET') {
+      const cached = await readMarketCache(env.DB)
+      if (cached && !cached.is_stale) return json(summarizeMarketPayload(cached))
+      try {
+        const fresh = await fetchAndCacheMarketData(env.DB)
+        return json(summarizeMarketPayload({ ...fresh, is_stale: false }))
+      } catch (err) {
+        if (cached) {
+          const warnings = [...(cached.warnings || []), `Live refresh failed; showing cached data (${String(err?.message || err)}).`]
+          return json(summarizeMarketPayload({ ...cached, is_stale: true, data_status: 'Cached Market Data', warnings }))
+        }
+        return json({ detail: `Data Unavailable: ${String(err?.message || err)}`, data_status: 'Data Unavailable' }, 503)
+      }
+    }
+
+    if (path === '/api/market/refresh' && request.method === 'POST') {
+      if (!env.DB) return json({ detail: 'Database binding unavailable.' }, 503)
+      const auth = await getSession(request, env)
+      if (!auth) return json({ detail: 'Authentication required.' }, 401)
+      if (!checkCsrf(request, auth)) return json({ detail: 'Invalid or missing CSRF token.' }, 403)
+      if (!(await checkRateLimit(env.DB, `mkt_refresh:${clientIp}`, 4, 300))) return json({ detail: 'Please wait before refreshing again.' }, 429)
+      try {
+        const fresh = await fetchAndCacheMarketData(env.DB)
+        return json({
+          data_status: fresh.data_status, is_synthetic: false, is_stale: false, provider: fresh.provider,
+          fetched_at: fresh.fetched_at, start_date: fresh.start_date, end_date: fresh.end_date,
+          latest_observation_date: fresh.latest_observation_date, trading_days: fresh.trading_days,
+          coverage_note: fresh.coverage_note, warnings: fresh.warnings || [],
+          optional_providers: { yahoo_chart_v8: true, frankfurter_fx: true, alpha_vantage: Boolean(env.ALPHA_VANTAGE_API_KEY), twelve_data: Boolean(env.TWELVE_DATA_API_KEY) },
+        })
+      } catch (err) {
+        return json({ detail: `Market data refresh failed: ${String(err?.message || err)}` }, 503)
+      }
+    }
 
     if (path === '/api/auth/status' && request.method === 'GET') {
       const configured = isGoogleConfigured(env)
@@ -578,10 +854,23 @@ export default {
         const now = new Date().toISOString()
         const id = `ptf_${randomToken(10)}`
         const setActive = body.set_active !== false
+        const baseCurrency = body.base_currency === 'USD' ? 'USD' : 'INR'
+        const source = body.clone_sample || body.source === 'sample_import' ? 'sample_import' : 'user'
+        const holdings = Array.isArray(body.holdings) ? body.holdings.filter(h => h && ALLOWED_SYMBOLS.has(String(h.symbol || '').toUpperCase())) : []
+        const weights = body.weights && typeof body.weights === 'object' ? body.weights : {}
+        if (Object.keys(weights).length === 0 && holdings.length === 0 && !body.clone_sample) {
+          return json({ detail: 'Add at least one holding or allocation weight.' }, 400)
+        }
         if (setActive) await env.DB.prepare('UPDATE portfolios SET is_active = 0 WHERE user_id = ?').bind(userId).run()
-        await env.DB.prepare('INSERT INTO portfolios (id, user_id, name, description, weights_json, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-          .bind(id, userId, String(body.name || 'Portfolio').slice(0, 80), String(body.description || '').slice(0, 240), JSON.stringify(body.weights || {}), setActive ? 1 : 0, now, now).run()
-        return json({ id, name: body.name, description: body.description || '', weights: body.weights || {}, is_active: setActive, created_at: now, updated_at: now }, 201)
+        try {
+          await env.DB.prepare('INSERT INTO portfolios (id, user_id, name, description, base_currency, weights_json, holdings_json, source, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            .bind(id, userId, String(body.name || 'Portfolio').slice(0, 80), String(body.description || '').slice(0, 240), baseCurrency, JSON.stringify(weights), JSON.stringify(holdings), source, setActive ? 1 : 0, now, now).run()
+        } catch {
+          // Compatibility fallback if 0003 migration has not been run in D1 yet
+          await env.DB.prepare('INSERT INTO portfolios (id, user_id, name, description, weights_json, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+            .bind(id, userId, String(body.name || 'Portfolio').slice(0, 80), String(body.description || '').slice(0, 240), JSON.stringify(weights), setActive ? 1 : 0, now, now).run()
+        }
+        return json({ id, name: body.name, description: body.description || '', base_currency: baseCurrency, weights, holdings, source, is_active: setActive, created_at: now, updated_at: now }, 201)
       }
       const pMatch = path.match(/^\/api\/workspace\/portfolios\/([^/]+)(\/duplicate)?$/)
       if (pMatch) {
@@ -593,9 +882,17 @@ export default {
           const id = `ptf_${randomToken(10)}`
           await env.DB.prepare('UPDATE portfolios SET is_active = 0 WHERE user_id = ?').bind(userId).run()
           const name = `${String(orig.name).slice(0, 72)} (Copy)`
-          await env.DB.prepare('INSERT INTO portfolios (id, user_id, name, description, weights_json, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)')
-            .bind(id, userId, name, orig.description, orig.weights_json, now, now).run()
-          return json({ id, name, description: orig.description, weights: JSON.parse(orig.weights_json), is_active: true, created_at: now, updated_at: now }, 201)
+          const holdingsJson = orig.holdings_json || '[]'
+          const baseCurrency = orig.base_currency || 'INR'
+          const source = orig.source || 'user'
+          try {
+            await env.DB.prepare('INSERT INTO portfolios (id, user_id, name, description, base_currency, weights_json, holdings_json, source, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)')
+              .bind(id, userId, name, orig.description, baseCurrency, orig.weights_json, holdingsJson, source, now, now).run()
+          } catch {
+            await env.DB.prepare('INSERT INTO portfolios (id, user_id, name, description, weights_json, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)')
+              .bind(id, userId, name, orig.description, orig.weights_json, now, now).run()
+          }
+          return json({ id, name, description: orig.description, base_currency: baseCurrency, weights: JSON.parse(orig.weights_json), holdings: JSON.parse(holdingsJson), source, is_active: true, created_at: now, updated_at: now }, 201)
         }
         if (request.method === 'PATCH') {
           const orig = await env.DB.prepare('SELECT * FROM portfolios WHERE id = ? AND user_id = ?').bind(pid, userId).first()
@@ -605,11 +902,18 @@ export default {
           if (body.is_active === true) await env.DB.prepare('UPDATE portfolios SET is_active = 0 WHERE user_id = ?').bind(userId).run()
           const name = body.name != null ? String(body.name).slice(0, 80) : orig.name
           const desc = body.description != null ? String(body.description).slice(0, 240) : orig.description
+          const baseCurrency = body.base_currency != null ? (body.base_currency === 'USD' ? 'USD' : 'INR') : (orig.base_currency || 'INR')
           const wJson = body.weights != null ? JSON.stringify(body.weights) : orig.weights_json
+          const hJson = body.holdings != null ? JSON.stringify(body.holdings) : (orig.holdings_json || '[]')
           const active = body.is_active != null ? (body.is_active ? 1 : 0) : orig.is_active
-          await env.DB.prepare('UPDATE portfolios SET name=?, description=?, weights_json=?, is_active=?, updated_at=? WHERE id=? AND user_id=?')
-            .bind(name, desc, wJson, active, now, pid, userId).run()
-          return json({ id: pid, name, description: desc, weights: JSON.parse(wJson), is_active: Boolean(active), created_at: orig.created_at, updated_at: now })
+          try {
+            await env.DB.prepare('UPDATE portfolios SET name=?, description=?, base_currency=?, weights_json=?, holdings_json=?, is_active=?, updated_at=? WHERE id=? AND user_id=?')
+              .bind(name, desc, baseCurrency, wJson, hJson, active, now, pid, userId).run()
+          } catch {
+            await env.DB.prepare('UPDATE portfolios SET name=?, description=?, weights_json=?, is_active=?, updated_at=? WHERE id=? AND user_id=?')
+              .bind(name, desc, wJson, active, now, pid, userId).run()
+          }
+          return json({ id: pid, name, description: desc, base_currency: baseCurrency, weights: JSON.parse(wJson), holdings: JSON.parse(hJson), source: orig.source || 'user', is_active: Boolean(active), created_at: orig.created_at, updated_at: now })
         }
         if (request.method === 'DELETE') {
           const res = await env.DB.prepare('DELETE FROM portfolios WHERE id = ? AND user_id = ?').bind(pid, userId).run()
@@ -647,6 +951,20 @@ export default {
           .bind(id, userId, String(body.portfolio_name || '').slice(0, 80), JSON.stringify(body.constraints || {}), JSON.stringify(body.summary || {}), now).run()
         return json({ id, portfolio_name: body.portfolio_name || '', constraints: body.constraints || {}, summary: body.summary || {}, created_at: now }, 201)
       }
+      if (path === '/api/workspace/watchlist' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}))
+        const sym = String(body.symbol || '').trim().toUpperCase()
+        if (!ALLOWED_SYMBOLS.has(sym)) return json({ detail: `Unknown asset symbol: ${sym}` }, 400)
+        const now = new Date().toISOString()
+        await env.DB.prepare('INSERT OR IGNORE INTO watchlists (user_id, symbol, created_at) VALUES (?, ?, ?)').bind(userId, sym, now).run()
+        return json({ symbol: sym, created_at: now }, 201)
+      }
+      const wMatch = path.match(/^\/api\/workspace\/watchlist\/([^/]+)$/)
+      if (wMatch && request.method === 'DELETE') {
+        const sym = decodeURIComponent(wMatch[1]).trim().toUpperCase()
+        await env.DB.prepare('DELETE FROM watchlists WHERE user_id = ? AND symbol = ?').bind(userId, sym).run()
+        return json({ ok: true })
+      }
       if (path === '/api/workspace/preferences' && request.method === 'PATCH') {
         const body = await request.json()
         const now = new Date().toISOString()
@@ -665,5 +983,11 @@ export default {
       return fetch(new Request(`${env.BACKEND_URL.replace(/\/$/, '')}${path}${url.search}`, request))
     }
     return new Response(null, { status: 404 })
+  },
+
+  async scheduled(_event, env, ctx) {
+    if (env.DB) {
+      ctx.waitUntil(fetchAndCacheMarketData(env.DB).catch(() => null))
+    }
   },
 }

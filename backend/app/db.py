@@ -201,6 +201,38 @@ def init_db() -> None:
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 ("0002_auth_onboarding", _now_iso()),
             )
+
+        if "0003_market_data_holdings" not in applied:
+            pcols = {r["name"] for r in conn.execute("PRAGMA table_info(portfolios)").fetchall()}
+            if "base_currency" not in pcols:
+                conn.execute("ALTER TABLE portfolios ADD COLUMN base_currency TEXT NOT NULL DEFAULT 'INR'")
+            if "holdings_json" not in pcols:
+                conn.execute("ALTER TABLE portfolios ADD COLUMN holdings_json TEXT NOT NULL DEFAULT '[]'")
+            if "source" not in pcols:
+                conn.execute("ALTER TABLE portfolios ADD COLUMN source TEXT NOT NULL DEFAULT 'user'")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS watchlists (
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    symbol TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, symbol)
+                );
+                CREATE INDEX IF NOT EXISTS idx_watchlists_user ON watchlists(user_id);
+                CREATE TABLE IF NOT EXISTS market_data_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    data_status TEXT NOT NULL,
+                    latest_observation_date TEXT,
+                    fetched_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                ("0003_market_data_holdings", _now_iso()),
+            )
         conn.commit()
 
 
@@ -634,11 +666,20 @@ def delete_user_account(user_id: str) -> bool:
 
 # --- Portfolios (strictly user_id scoped) ---
 def _portfolio_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
+    raw_holdings = row["holdings_json"] if "holdings_json" in keys and row["holdings_json"] else "[]"
+    try:
+        holdings = json.loads(raw_holdings)
+    except Exception:
+        holdings = []
     return {
         "id": row["id"],
         "name": row["name"],
         "description": row["description"],
+        "base_currency": row["base_currency"] if "base_currency" in keys and row["base_currency"] else "INR",
         "weights": json.loads(row["weights_json"]),
+        "holdings": holdings if isinstance(holdings, list) else [],
+        "source": row["source"] if "source" in keys and row["source"] else "user",
         "is_active": bool(row["is_active"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -660,6 +701,9 @@ def create_portfolio(
     name: str,
     weights: Dict[str, float],
     description: str = "",
+    base_currency: str = "INR",
+    holdings: Optional[List[Dict[str, Any]]] = None,
+    source: str = "user",
     set_active: bool = True,
 ) -> Dict[str, Any]:
     init_db()
@@ -672,9 +716,15 @@ def create_portfolio(
         if set_active:
             conn.execute("UPDATE portfolios SET is_active = 0 WHERE user_id = ?", (user_id,))
         conn.execute(
-            """INSERT INTO portfolios (id, user_id, name, description, weights_json, is_active, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (pid, user_id, name.strip()[:80], description.strip()[:240], json.dumps(weights), 1 if set_active else 0, now, now),
+            """INSERT INTO portfolios (id, user_id, name, description, base_currency, weights_json, holdings_json, source, is_active, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                pid, user_id, name.strip()[:80], description.strip()[:240],
+                "USD" if base_currency == "USD" else "INR",
+                json.dumps(weights), json.dumps(holdings or []),
+                "sample_import" if source == "sample_import" else "user",
+                1 if set_active else 0, now, now,
+            ),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM portfolios WHERE id = ? AND user_id = ?", (pid, user_id)).fetchone()
@@ -686,7 +736,9 @@ def update_portfolio(
     portfolio_id: str,
     name: Optional[str] = None,
     description: Optional[str] = None,
+    base_currency: Optional[str] = None,
     weights: Optional[Dict[str, float]] = None,
+    holdings: Optional[List[Dict[str, Any]]] = None,
     is_active: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
     init_db()
@@ -695,9 +747,12 @@ def update_portfolio(
         row = conn.execute("SELECT * FROM portfolios WHERE id = ? AND user_id = ?", (portfolio_id, user_id)).fetchone()
         if not row:
             return None
+        keys = row.keys()
         new_name = row["name"] if name is None else name.strip()[:80]
         new_desc = row["description"] if description is None else description.strip()[:240]
+        new_ccy = (row["base_currency"] if "base_currency" in keys and row["base_currency"] else "INR") if base_currency is None else ("USD" if base_currency == "USD" else "INR")
         new_weights = row["weights_json"] if weights is None else json.dumps(weights)
+        new_holdings = (row["holdings_json"] if "holdings_json" in keys and row["holdings_json"] else "[]") if holdings is None else json.dumps(holdings)
         if is_active is True:
             conn.execute("UPDATE portfolios SET is_active = 0 WHERE user_id = ?", (user_id,))
             new_active = 1
@@ -706,9 +761,9 @@ def update_portfolio(
         else:
             new_active = row["is_active"]
         conn.execute(
-            """UPDATE portfolios SET name = ?, description = ?, weights_json = ?, is_active = ?, updated_at = ?
+            """UPDATE portfolios SET name = ?, description = ?, base_currency = ?, weights_json = ?, holdings_json = ?, is_active = ?, updated_at = ?
                WHERE id = ? AND user_id = ?""",
-            (new_name, new_desc, new_weights, new_active, now, portfolio_id, user_id),
+            (new_name, new_desc, new_ccy, new_weights, new_holdings, new_active, now, portfolio_id, user_id),
         )
         conn.commit()
         updated = conn.execute("SELECT * FROM portfolios WHERE id = ? AND user_id = ?", (portfolio_id, user_id)).fetchone()
@@ -721,12 +776,16 @@ def duplicate_portfolio(user_id: str, portfolio_id: str) -> Optional[Dict[str, A
         row = conn.execute("SELECT * FROM portfolios WHERE id = ? AND user_id = ?", (portfolio_id, user_id)).fetchone()
     if not row:
         return None
-    copy_name = f"{row['name'][:72]} (Copy)"
+    d = _portfolio_row_to_dict(row)
+    copy_name = f"{d['name'][:72]} (Copy)"
     return create_portfolio(
         user_id=user_id,
         name=copy_name,
-        weights=json.loads(row["weights_json"]),
-        description=row["description"],
+        weights=d["weights"],
+        description=d["description"],
+        base_currency=d["base_currency"],
+        holdings=d["holdings"],
+        source=d["source"],
         set_active=True,
     )
 
@@ -939,12 +998,91 @@ def update_user_preferences(
     return get_user_preferences(user_id)
 
 
+# --- Watchlists ---
+def list_watchlist(user_id: str) -> List[Dict[str, Any]]:
+    init_db()
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT symbol, created_at FROM watchlists WHERE user_id = ? ORDER BY created_at DESC",
+            (user_id,),
+        ).fetchall()
+    return [{"symbol": r["symbol"], "created_at": r["created_at"]} for r in rows]
+
+
+def add_watchlist_item(user_id: str, symbol: str) -> Dict[str, Any]:
+    init_db()
+    now = _now_iso()
+    clean = symbol.strip().upper()[:24]
+    with _conn() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO watchlists (user_id, symbol, created_at) VALUES (?, ?, ?)",
+            (user_id, clean, now),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT symbol, created_at FROM watchlists WHERE user_id = ? AND symbol = ?",
+            (user_id, clean),
+        ).fetchone()
+    return {"symbol": row["symbol"], "created_at": row["created_at"]}
+
+
+def remove_watchlist_item(user_id: str, symbol: str) -> bool:
+    init_db()
+    clean = symbol.strip().upper()[:24]
+    with _conn() as conn:
+        cur = conn.execute("DELETE FROM watchlists WHERE user_id = ? AND symbol = ?", (user_id, clean))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+# --- Shared Market Data Cache ---
+def get_market_data_cache(cache_key: str = "real_3y") -> Optional[Dict[str, Any]]:
+    init_db()
+    with _conn() as conn:
+        row = conn.execute("SELECT * FROM market_data_cache WHERE cache_key = ?", (cache_key,)).fetchone()
+    if not row:
+        return None
+    return {
+        "cache_key": row["cache_key"],
+        "provider": row["provider"],
+        "data_status": row["data_status"],
+        "latest_observation_date": row["latest_observation_date"],
+        "fetched_at": row["fetched_at"],
+        "payload": json.loads(row["payload_json"]),
+    }
+
+
+def set_market_data_cache(payload: Dict[str, Any], cache_key: str = "real_3y") -> None:
+    init_db()
+    with _conn() as conn:
+        conn.execute(
+            """INSERT INTO market_data_cache (cache_key, provider, data_status, latest_observation_date, fetched_at, payload_json)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(cache_key) DO UPDATE SET
+                 provider = excluded.provider,
+                 data_status = excluded.data_status,
+                 latest_observation_date = excluded.latest_observation_date,
+                 fetched_at = excluded.fetched_at,
+                 payload_json = excluded.payload_json""",
+            (
+                cache_key,
+                str(payload.get("provider") or "Yahoo Finance Chart v8"),
+                str(payload.get("data_status") or "Latest Available Close"),
+                payload.get("latest_observation_date"),
+                str(payload.get("fetched_at") or _now_iso()),
+                json.dumps(payload),
+            ),
+        )
+        conn.commit()
+
+
 def get_workspace(user_id: str) -> Dict[str, Any]:
     return {
         "portfolios": list_portfolios(user_id),
         "saved_scenarios": list_saved_scenarios(user_id),
         "simulation_history": list_simulation_history(user_id),
         "optimization_history": list_optimization_history(user_id),
+        "watchlists": list_watchlist(user_id),
         "preferences": get_user_preferences(user_id),
     }
 

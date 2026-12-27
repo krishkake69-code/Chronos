@@ -9,10 +9,12 @@ import {
   Clock,
   Compass,
   Cpu,
+  Database,
   Globe,
   HelpCircle,
   LogOut,
   MoreHorizontal,
+  RefreshCw,
   Settings,
   Shield,
   ShieldAlert,
@@ -21,6 +23,7 @@ import {
   X,
 } from 'lucide-react'
 import { api, setCsrfToken } from './api'
+import { computePortfolioAnalytics } from './quant'
 import { AuthModal, LegalModal, type AuthMode } from './components/AuthModal'
 import {
   AllocationBarChart,
@@ -41,6 +44,7 @@ import type {
   BacktestResponse,
   DatasetSummary,
   FactorShock,
+  HoldingInput,
   OptimizationResponse,
   SavedPortfolio,
   SavedScenario,
@@ -147,6 +151,9 @@ export default function App() {
   const [profileMenuOpen, setProfileMenuOpen] = useState(false)
   const [workspaceModalTab, setWorkspaceModalTab] = useState<WorkspaceTab | null>(null)
   const [walkthroughStep, setWalkthroughStep] = useState<number>(0)
+  const [universeMode, setUniverseMode] = useState<'market' | 'my'>('market')
+  const [dataStatusOpen, setDataStatusOpen] = useState(false)
+  const [refreshingData, setRefreshingData] = useState(false)
   const walkthroughRef = useRef(false)
 
   const showNotice = (text: string) => {
@@ -181,7 +188,7 @@ export default function App() {
     }
   }, [introMinDone, data, introMounted, introExiting])
 
-  const loadWorkspace = async () => {
+  const loadWorkspace = async (switchToMy = false) => {
     const ws = await api.getWorkspace()
     setWorkspace(ws)
     if (ws.preferences) {
@@ -192,9 +199,16 @@ export default function App() {
     if (active) {
       setActivePortfolioId(active.id)
       setWeights(active.weights)
+      setSim(null)
+      setOpt(null)
       const sc = await api.runScenario({ scenario_id: 'combined_macro', weights: active.weights })
       setScenario(sc)
       setContagionStep(sc.contagion_timeline.length - 1)
+      if (switchToMy) setUniverseMode('my')
+    } else {
+      setActivePortfolioId(null)
+      setSim(null)
+      setOpt(null)
     }
   }
 
@@ -325,18 +339,38 @@ export default function App() {
 
   // Authenticated workspace mutations
   const activePortfolio = workspace?.portfolios.find(p => p.id === activePortfolioId) ?? null
+  const activeAnalytics = data && (activePortfolio || !authStatus.authenticated)
+    ? computePortfolioAnalytics(
+        data,
+        activePortfolio?.weights ?? weights,
+        activePortfolio?.holdings ?? [],
+        activePortfolio?.base_currency ?? 'INR'
+      )
+    : null
 
-  const handleCreatePortfolio = async (name: string, cloneSample: boolean) => {
-    const created = await api.createPortfolio({ name, weights: cloneSample ? undefined : weights, clone_sample: cloneSample, set_active: true })
+  const handleCreatePortfolio = async (payload: {
+    name: string
+    base_currency?: 'INR' | 'USD'
+    clone_sample?: boolean
+    weights?: Record<string, number>
+    holdings?: HoldingInput[]
+    source?: 'user' | 'sample_import'
+  }) => {
+    const created = await api.createPortfolio({ ...payload, set_active: true })
     setActivePortfolioId(created.id)
     setWeights(created.weights)
-    await loadWorkspace()
+    setSim(null)
+    setOpt(null)
+    await loadWorkspace(true)
     showNotice(`Created portfolio "${created.name}".`)
   }
 
   const handleSelectPortfolio = async (p: SavedPortfolio) => {
     setActivePortfolioId(p.id)
     setWeights(p.weights)
+    setSim(null)
+    setOpt(null)
+    setUniverseMode('my')
     await api.updatePortfolio(p.id, { is_active: true })
     const sc = await api.runScenario({ scenario_id: scenario?.scenario_id ?? 'combined_macro', weights: p.weights })
     setScenario(sc)
@@ -345,9 +379,31 @@ export default function App() {
     showNotice(`Loaded "${p.name}".`)
   }
 
-  const handleRenamePortfolio = async (id: string, name: string) => {
-    await api.updatePortfolio(id, { name })
+  const handleToggleWatchlist = async (symbol: string, isWatched: boolean) => {
+    if (isWatched) await api.removeWatchlist(symbol)
+    else await api.addWatchlist(symbol)
     await loadWorkspace()
+  }
+
+  const handleRefreshMarketData = async () => {
+    if (!authStatus.authenticated) {
+      setAuthMode('login'); setAuthModalOpen(true); return
+    }
+    setRefreshingData(true)
+    try {
+      await api.refreshMarketData()
+      const fresh = await api.dataSummary()
+      setData(fresh)
+      setSim(null)
+      setOpt(null)
+      const sc = await api.runScenario({ scenario_id: scenario?.scenario_id ?? 'combined_macro', weights })
+      setScenario(sc)
+      showNotice(`Market data refreshed (${fresh.end_date}).`)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Market data refresh failed.')
+    } finally {
+      setRefreshingData(false)
+    }
   }
 
   const handleDuplicatePortfolio = async (id: string) => {
@@ -494,10 +550,12 @@ export default function App() {
     if (active) setWeights(active.weights)
   }
 
-  const handleUpdatePortfolioWeights = async (id: string, nextWeights: Record<string, number>) => {
-    const updated = await api.updatePortfolio(id, { weights: nextWeights })
-    if (activePortfolioId === id) {
+  const handleUpdatePortfolio = async (id: string, payload: { name?: string; base_currency?: 'INR' | 'USD'; weights?: Record<string, number>; holdings?: HoldingInput[] }) => {
+    const updated = await api.updatePortfolio(id, payload)
+    if (activePortfolioId === id && (payload.weights || payload.holdings)) {
       setWeights(updated.weights)
+      setSim(null)
+      setOpt(null)
       const sc = await api.runScenario({ scenario_id: scenario?.scenario_id ?? 'combined_macro', weights: updated.weights })
       setScenario(sc)
       setContagionStep(sc.contagion_timeline.length - 1)
@@ -598,9 +656,49 @@ export default function App() {
           </button>
 
           <div className="flex items-center gap-2 text-xs shrink-0">
-            <span className="hidden lg:inline-flex px-2.5 py-1 rounded-full border border-[#D8B77A]/25 text-[#D8B77A]/90 bg-[#101014] text-[10.5px]">
-              Synthetic Calibrated Data
-            </span>
+            <div className="relative hidden md:block">
+              <button
+                type="button"
+                onClick={() => setDataStatusOpen(o => !o)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border bg-[#101014] text-[10.5px] transition ${
+                  data.is_synthetic
+                    ? 'border-[#FBBF24]/35 text-[#FBBF24]'
+                    : data.is_stale
+                      ? 'border-[#FBBF24]/35 text-[#FBBF24]'
+                      : 'border-[#42D6A4]/35 text-[#68E3B9]'
+                }`}
+              >
+                <Database className="w-3 h-3" />
+                <span>{data.data_status || (data.is_synthetic ? 'Sample Workspace' : 'Latest Available Close')}</span>
+              </button>
+              {dataStatusOpen && (
+                <div className="absolute right-0 mt-2 w-72 spatial-panel rounded-2xl p-3.5 z-50 text-[11px] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-[#F5F1E8]">{data.data_status || 'Market Data Status'}</span>
+                    <button type="button" onClick={() => setDataStatusOpen(false)} aria-label="Close status"><X className="w-3.5 h-3.5 text-[#8E919B]" /></button>
+                  </div>
+                  <div className="text-[#8E919B] space-y-1">
+                    <div>Provider: <span className="text-[#E2E3E8]">{data.provider || 'Yahoo Finance Chart v8'}</span></div>
+                    <div>Observation: <span className="text-[#E2E3E8] tabular">{data.latest_observation_date || data.end_date}</span></div>
+                    <div>Coverage: <span className="text-[#E2E3E8] tabular">{data.trading_days} days ({data.start_date} – {data.end_date})</span></div>
+                  </div>
+                  {data.warnings && data.warnings.length > 0 && (
+                    <div className="text-[10px] text-[#FBBF24]/90 border-t border-white/8 pt-2 space-y-0.5">
+                      {data.warnings.slice(0, 2).map((w, i) => <div key={i}>• {w}</div>)}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    disabled={refreshingData}
+                    onClick={() => void handleRefreshMarketData()}
+                    className="w-full min-h-[32px] rounded-full border border-[#D8B77A]/45 text-[#D8B77A] inline-flex items-center justify-center gap-1.5 font-medium"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${refreshingData ? 'animate-spin' : ''}`} />
+                    {refreshingData ? 'Refreshing…' : 'Refresh Market Data'}
+                  </button>
+                </div>
+              )}
+            </div>
             {busy && <span className="hidden sm:inline text-[#D8B77A] text-[11px] animate-pulse">{busy}</span>}
             {notice && <span className="hidden sm:inline text-[#42D6A4] text-[11px]">{notice}</span>}
             {error && <span className="hidden sm:inline text-[#FF657C] text-[11px] truncate max-w-[160px]">{error}</span>}
@@ -678,11 +776,60 @@ export default function App() {
       {isSpatial ? (
         <div className="flex-1 min-h-0 flex flex-col relative overflow-hidden">
           <div className="flex-1 min-h-0 flex flex-col relative">
+            {/* Market Universe / My Universe switcher */}
+            <div className="shrink-0 z-20 flex items-center justify-between gap-2 px-3 sm:px-6 py-1.5 bg-[#07070A]/85 border-b border-white/6">
+              <div className="inline-flex rounded-full border border-white/12 bg-[#0B0B0F] p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setUniverseMode('market')}
+                  className={`px-3 py-1 rounded-full font-medium transition ${universeMode === 'market' ? 'bg-[#D8B77A] text-[#050507]' : 'text-[#8E919B] hover:text-[#F5F1E8]'}`}
+                >
+                  Market Universe
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUniverseMode('my')}
+                  className={`px-3 py-1 rounded-full font-medium transition ${universeMode === 'my' ? 'bg-[#D8B77A] text-[#050507]' : 'text-[#8E919B] hover:text-[#F5F1E8]'}`}
+                >
+                  My Universe
+                </button>
+              </div>
+              <div className="flex items-center gap-2 text-[10.5px] text-[#8E919B] truncate">
+                <span className="hidden sm:inline truncate">
+                  {universeMode === 'my'
+                    ? (activePortfolio ? `${activePortfolio.name}${activePortfolio.source === 'sample_import' ? ' (Sample Import)' : ''}` : 'No personal portfolio yet')
+                    : `${data.end_date} · ${data.trading_days}d real EOD`}
+                </span>
+                {authStatus.authenticated && universeMode === 'my' && (
+                  <button type="button" onClick={() => setWorkspaceModalTab('workspace')} className="px-2.5 py-1 rounded-full border border-[#D8B77A]/40 text-[#D8B77A] font-medium shrink-0">
+                    {activePortfolio ? 'Manage' : 'Create'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {universeMode === 'my' && authStatus.authenticated && !activePortfolio ? (
+              <div className="flex-1 min-h-0 flex items-center justify-center p-6 text-center">
+                <div className="max-w-md space-y-4 spatial-panel rounded-3xl p-7">
+                  <div className="text-[10.5px] tracking-[0.2em] uppercase text-[#D8B77A]">My Universe · Clean Workspace</div>
+                  <h2 className="font-display text-3xl text-[#F5F1E8]">No personal portfolio yet</h2>
+                  <p className="text-xs text-[#8E919B] leading-relaxed">
+                    Your personal VaR, CVaR, exposure, and stress impacts remain unavailable until you create or import a portfolio. No fabricated defaults are shown.
+                  </p>
+                  <div className="flex flex-wrap justify-center gap-2 pt-1 text-xs">
+                    <button type="button" onClick={() => setWorkspaceModalTab('workspace')} className="min-h-[40px] px-4 rounded-full bg-[#D8B77A] text-[#050507] font-semibold">Create Portfolio</button>
+                    <button type="button" onClick={() => { void handleCreatePortfolio({ name: 'Sample Import', clone_sample: true, source: 'sample_import' }) }} className="min-h-[40px] px-4 rounded-full border border-[#D8B77A]/45 text-[#D8B77A] font-medium">Import Sample Portfolio</button>
+                    <button type="button" onClick={() => setUniverseMode('market')} className="min-h-[40px] px-4 rounded-full border border-white/15 text-[#F5F1E8]">Explore Market Universe</button>
+                  </div>
+                </div>
+              </div>
+            ) : (
             <DigitalTwin3D
               fullViewport
+              universeMode={universeMode}
               assets={data.assets}
               edges={scenario?.network_edges ?? []}
-              weights={weights}
+              weights={universeMode === 'my' && activePortfolio ? activePortfolio.weights : weights}
               scenario={scenario}
               contagionStep={contagionStep}
               selectedSymbol={selectedSymbol}
@@ -692,27 +839,46 @@ export default function App() {
                 if (typeof window !== 'undefined' && window.innerWidth < 768) setMobileAssetSheet(true)
               }}
             />
+            )}
 
             {/* Desktop Editorial Callout / Personalized Greeting */}
-            {view === 'overview' && (
-              <div className="pointer-events-none hidden lg:block absolute bottom-24 left-7 z-20 max-w-sm">
+            {view === 'overview' && !(universeMode === 'my' && authStatus.authenticated && !activePortfolio) && (
+              <div className="pointer-events-none hidden lg:block absolute bottom-24 left-7 z-20 max-w-md">
                 <div className="text-[10.5px] tracking-[0.22em] text-[#D8B77A] uppercase mb-1.5">
-                  {authStatus.authenticated ? `Welcome back, ${firstName}` : 'Explore CHRONOS · Sample Workspace'}
+                  {authStatus.authenticated
+                    ? (activePortfolio ? `${activePortfolio.name}${activePortfolio.source === 'sample_import' ? ' · Sample Import' : ''}` : `Welcome back, ${firstName}`)
+                    : `Explore CHRONOS · ${data.is_synthetic ? 'Sample Workspace' : 'Real Market Data'}`}
                 </div>
                 <h1 className="font-display text-4xl leading-[1.08] text-[#F5F1E8]">
                   See risk before it spreads.
                 </h1>
                 <div className="mt-4 flex items-center gap-6 tabular">
+                  {activeAnalytics?.marketValue != null && (
+                    <div>
+                      <div className="text-[10px] tracking-widest text-[#8E919B] uppercase">Market Value</div>
+                      <div className="text-xl font-semibold text-[#F5F1E8]">
+                        {activeAnalytics.baseCurrency === 'USD' ? '$' : '₹'}{activeAnalytics.marketValue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                      </div>
+                    </div>
+                  )}
                   <div>
                     <div className="text-[10px] tracking-widest text-[#8E919B] uppercase">Scenario Impact</div>
                     <div className={`text-xl font-semibold ${(scenario?.portfolio_total_pct ?? 0) < 0 ? 'text-[#FF657C]' : 'text-[#42D6A4]'}`}>
-                      {scenario ? pctRaw(scenario.portfolio_total_pct) : '—'}
+                      {authStatus.authenticated && !activePortfolio ? '—' : (scenario ? pctRaw(scenario.portfolio_total_pct) : '—')}
                     </div>
                   </div>
                   <div>
-                    <div className="text-[10px] tracking-widest text-[#8E919B] uppercase">CVaR (95%)</div>
+                    <div className="text-[10px] tracking-widest text-[#8E919B] uppercase">
+                      {sim ? 'CVaR (95%)' : 'Annual Vol'}
+                    </div>
                     <div className="text-xl font-semibold text-[#F5F1E8]">
-                      {sim ? `${(sim.cvar_95 * 100).toFixed(1)}%` : '—'}
+                      {authStatus.authenticated && !activePortfolio
+                        ? '—'
+                        : sim
+                          ? `${(sim.cvar_95 * 100).toFixed(1)}%`
+                          : activeAnalytics
+                            ? `${(activeAnalytics.annualVol * 100).toFixed(1)}%`
+                            : '—'}
                     </div>
                   </div>
                   <button
@@ -1457,16 +1623,17 @@ export default function App() {
           initialTab={workspaceModalTab}
           user={authStatus.user}
           assets={data.assets}
+          data={data}
           workspace={workspace}
           activePortfolioId={activePortfolioId}
           emailDeliveryConfigured={authStatus.email_delivery_configured}
           onClose={() => setWorkspaceModalTab(null)}
           onSelectPortfolio={p => void handleSelectPortfolio(p)}
           onCreatePortfolio={handleCreatePortfolio}
-          onUpdatePortfolioWeights={handleUpdatePortfolioWeights}
-          onRenamePortfolio={handleRenamePortfolio}
+          onUpdatePortfolio={handleUpdatePortfolio}
           onDuplicatePortfolio={handleDuplicatePortfolio}
           onDeletePortfolio={handleDeletePortfolio}
+          onToggleWatchlist={handleToggleWatchlist}
           onLoadScenario={handleLoadSavedScenario}
           onDeleteScenario={handleDeleteSavedScenario}
           onUpdateProfile={handleUpdateProfile}

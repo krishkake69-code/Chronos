@@ -1,19 +1,17 @@
-# Release Checklist (v1.6.0-rc1)
+# Release Checklist (v1.7.0-rc1)
 
-- [x] Guest Sample Workspace works without authentication; no public `90s Demo` or replay button
-- [x] Automatic cinematic intro plays on initial load and every refresh
-- [x] Email/password registration & login (PBKDF2-SHA256, 100k iterations, unique 16-byte salts)
-- [x] Password visibility toggles, strength validation, password-manager & paste support
-- [x] Single-use hashed email verification & password reset tokens with session invalidation
-- [x] Generic non-enumerating forgot-password responses & honest email-delivery status
-- [x] Rate limiting on auth endpoints (`429`)
-- [x] Safe Google account linking requiring verified password ownership (never auto-merges)
-- [x] First-time onboarding (walkthrough / create portfolio / skip) persisted server-side
-- [x] Returning-user workspace persistence, weight editor, optimization history, export & reauthenticated account deletion
-- [x] Isolated guided walkthrough accessible from profile menu / Help without modifying user data
-- [x] `pytest -v backend/tests/`: **11/11 passed**
+- [x] Real 3-year historical market data ingested (739 aligned trading days, `2023-12-27` to `2026-12-24`, Yahoo Finance Chart v8)
+- [x] Corporate action verified: `TATAMOTORS` mapped to `TMPV.NS` with note; `GOLD`/`BRENT` USD proxies convert via `USDINR`
+- [x] No silent synthetic fallback (`503 Data Unavailable` / stale `Cached Market Data` warning when provider unreachable)
+- [x] Honest dynamic data-status pill with provider, latest observation date, coverage, warnings & refresh button
+- [x] Clean authenticated empty workspace (0 portfolios, no forced sample data, no fabricated balances or VaR/CVaR)
+- [x] Real Portfolio Builder: `INR`/`USD` base currency, asset search, Weight % vs Quantity + optional avg buy price, `Sample Import` label
+- [x] Genuine portfolio-specific calculations across backend & client-side `quant.ts` (Monte Carlo, Optimization, Backtest, Scenarios)
+- [x] `Market Universe` / `My Universe` 3D modes + Watchlist CRUD with server-side user isolation
+- [x] Cloudflare Worker D1 `market_data_cache` + 6h cron trigger (`scheduled()`)
+- [x] `pytest -v backend/tests/`: **13/13 passed** (1.62s)
 - [x] `node --check frontend/worker/index.js`: **passed**
-- [x] `tsc -b && vite build`: **passed** (571ms)
-- [ ] **External setup required:** Apply D1 migration `0002_auth_onboarding.sql` on remote `chronos-db`
-- [ ] **External setup required:** Configure `RESEND_API_KEY` and `EMAIL_FROM` for live verification/reset emails
-- [ ] **Manual live verification:** End-to-end Google & email auth on deployed HTTPS domain + mobile/desktop checks
+- [x] `tsc -b && vite build`: **passed** (587ms)
+- [x] `dist/` secret scan: **clean**
+- [ ] **External setup after push:** Execute `frontend/migrations/0003_market_data_holdings.sql` in Cloudflare D1 Console
+- [ ] **Optional:** Configure `RESEND_API_KEY` / `EMAIL_FROM` for live verification & reset emails

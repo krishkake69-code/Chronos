@@ -1,7 +1,9 @@
-import { useState } from 'react'
-import { CheckCircle2, Compass, Copy, Download, LogOut, Plus, Shield, Trash2, X } from 'lucide-react'
+import { useMemo, useState } from 'react'
+import { CheckCircle2, Compass, Copy, Download, LogOut, Plus, Search, Shield, Star, Trash2, X } from 'lucide-react'
 import type {
   AssetMeta,
+  DatasetSummary,
+  HoldingInput,
   SavedPortfolio,
   SavedScenario,
   UserPreferences,
@@ -16,16 +18,29 @@ interface WorkspaceModalProps {
   initialTab: WorkspaceTab
   user: UserProfile
   assets: AssetMeta[]
+  data: DatasetSummary
   workspace: WorkspaceResponse | null
   activePortfolioId: string | null
   emailDeliveryConfigured: boolean
   onClose: () => void
   onSelectPortfolio: (p: SavedPortfolio) => void
-  onCreatePortfolio: (name: string, cloneSample: boolean, customWeights?: Record<string, number>) => Promise<void>
-  onUpdatePortfolioWeights: (id: string, weights: Record<string, number>) => Promise<void>
-  onRenamePortfolio: (id: string, name: string) => Promise<void>
+  onCreatePortfolio: (payload: {
+    name: string
+    base_currency?: 'INR' | 'USD'
+    clone_sample?: boolean
+    weights?: Record<string, number>
+    holdings?: HoldingInput[]
+    source?: 'user' | 'sample_import'
+  }) => Promise<void>
+  onUpdatePortfolio: (id: string, payload: {
+    name?: string
+    base_currency?: 'INR' | 'USD'
+    weights?: Record<string, number>
+    holdings?: HoldingInput[]
+  }) => Promise<void>
   onDuplicatePortfolio: (id: string) => Promise<void>
   onDeletePortfolio: (id: string) => Promise<void>
+  onToggleWatchlist: (symbol: string, isWatched: boolean) => Promise<void>
   onLoadScenario: (sc: SavedScenario) => void
   onDeleteScenario: (id: string) => Promise<void>
   onUpdateProfile: (name: string) => Promise<void>
@@ -39,9 +54,19 @@ interface WorkspaceModalProps {
 }
 
 export function WorkspaceModal(props: WorkspaceModalProps) {
-  const { open, user, assets, workspace, activePortfolioId, onClose } = props
+  const { open, user, assets, data, workspace, activePortfolioId, onClose } = props
   const [tab, setTab] = useState<WorkspaceTab>(props.initialTab)
-  const [newName, setNewName] = useState('')
+
+  // Real Portfolio Builder state
+  const [builderOpen, setBuilderOpen] = useState(false)
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [pName, setPName] = useState('')
+  const [baseCcy, setBaseCcy] = useState<'INR' | 'USD'>('INR')
+  const [holdingMode, setHoldingMode] = useState<'weight' | 'quantity'>('weight')
+  const [assetQuery, setAssetQuery] = useState('')
+  const [draftHoldings, setDraftHoldings] = useState<HoldingInput[]>([])
+
+  // Account & Security state
   const [displayName, setDisplayName] = useState(user.name)
   const [curPw, setCurPw] = useState('')
   const [newPw, setNewPw] = useState('')
@@ -49,13 +74,31 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
   const [deletePw, setDeletePw] = useState('')
   const [deleteText, setDeleteText] = useState('')
   const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false)
-  const [editingWeightsId, setEditingWeightsId] = useState<string | null>(null)
-  const [draftWeights, setDraftWeights] = useState<Record<string, number>>({})
   const [editingNameId, setEditingNameId] = useState<string | null>(null)
   const [draftName, setDraftName] = useState('')
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState<string | null>(null)
   const [err, setErr] = useState<string | null>(null)
+
+  const watchedSet = useMemo(() => new Set((workspace?.watchlists ?? []).map(w => w.symbol)), [workspace?.watchlists])
+  const fx = data.latest_prices.USDINR || 1
+  const filteredAssets = useMemo(() => {
+    const q = assetQuery.trim().toLowerCase()
+    return assets.filter(a => !q || a.symbol.toLowerCase().includes(q) || a.name.toLowerCase().includes(q) || a.sector.toLowerCase().includes(q))
+  }, [assets, assetQuery])
+
+  const liveDraftValuation = useMemo(() => {
+    if (holdingMode !== 'quantity') return null
+    let totalInr = 0
+    for (const h of draftHoldings) {
+      const qty = h.quantity ?? 0
+      if (qty <= 0) continue
+      const meta = assets.find(a => a.symbol === h.symbol)
+      const px = data.latest_prices[h.symbol] ?? 0
+      totalInr += qty * (meta?.currency === 'USD' ? px * fx : px)
+    }
+    return totalInr > 0 ? (baseCcy === 'USD' ? totalInr / fx : totalInr) : null
+  }, [draftHoldings, holdingMode, assets, data.latest_prices, fx, baseCcy])
 
   if (!open) return null
   const firstName = user.name.split(' ')[0] || 'Investor'
@@ -72,6 +115,94 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
     }
   }
 
+  const openNewBuilder = () => {
+    setEditingId(null)
+    setPName('')
+    setBaseCcy('INR')
+    setHoldingMode('weight')
+    setDraftHoldings([
+      { symbol: 'HDFCBANK', mode: 'weight', weight: 40 },
+      { symbol: 'TCS', mode: 'weight', weight: 35 },
+      { symbol: 'GOLD', mode: 'weight', weight: 25 },
+    ])
+    setBuilderOpen(true)
+    setErr(null)
+    setMsg(null)
+  }
+
+  const openEditBuilder = (p: SavedPortfolio) => {
+    setEditingId(p.id)
+    setPName(p.name)
+    setBaseCcy(p.base_currency || 'INR')
+    const hasQty = (p.holdings ?? []).some(h => h.mode === 'quantity' && (h.quantity ?? 0) > 0)
+    if (hasQty && p.holdings?.length) {
+      setHoldingMode('quantity')
+      setDraftHoldings(p.holdings.map(h => ({ ...h })))
+    } else {
+      setHoldingMode('weight')
+      const rows = Object.entries(p.weights)
+        .filter(([, w]) => w > 0.0005)
+        .map(([symbol, w]) => ({ symbol, mode: 'weight' as const, weight: Number((w * 100).toFixed(1)) }))
+      setDraftHoldings(rows)
+    }
+    setBuilderOpen(true)
+    setErr(null)
+    setMsg(null)
+  }
+
+  const addHoldingSymbol = (symbol: string) => {
+    if (draftHoldings.some(h => h.symbol === symbol)) return
+    setDraftHoldings(prev => [
+      ...prev,
+      holdingMode === 'quantity'
+        ? { symbol, mode: 'quantity', quantity: 10 }
+        : { symbol, mode: 'weight', weight: 10 },
+    ])
+  }
+
+  const submitBuilder = async () => {
+    if (!pName.trim()) { setErr('Please enter a portfolio name.'); return }
+    const active = draftHoldings.filter(h => (holdingMode === 'quantity' ? (h.quantity ?? 0) > 0 : (h.weight ?? 0) > 0))
+    if (!active.length) { setErr('Add at least one holding with a positive value.'); return }
+
+    let weights: Record<string, number> = {}
+    const holdings: HoldingInput[] = active.map(h => ({
+      symbol: h.symbol,
+      mode: holdingMode,
+      ...(holdingMode === 'quantity'
+        ? { quantity: Number(h.quantity), ...(h.avg_buy_price && h.avg_buy_price > 0 ? { avg_buy_price: Number(h.avg_buy_price) } : {}) }
+        : { weight: Number(h.weight) }),
+    }))
+
+    if (holdingMode === 'quantity') {
+      let tot = 0
+      const vals: Record<string, number> = {}
+      for (const h of holdings) {
+        const meta = assets.find(a => a.symbol === h.symbol)
+        const px = data.latest_prices[h.symbol] ?? 0
+        const v = (h.quantity ?? 0) * (meta?.currency === 'USD' ? px * fx : px)
+        vals[h.symbol] = v
+        tot += v
+      }
+      if (tot <= 0) { setErr('Quantity holdings must have positive market value.'); return }
+      weights = Object.fromEntries(assets.map(a => [a.symbol, Number(((vals[a.symbol] ?? 0) / tot).toFixed(6))]))
+    } else {
+      const tot = holdings.reduce((s, h) => s + (h.weight ?? 0), 0)
+      const bySym = Object.fromEntries(holdings.map(h => [h.symbol, (h.weight ?? 0) / tot]))
+      weights = Object.fromEntries(assets.map(a => [a.symbol, Number((bySym[a.symbol] ?? 0).toFixed(6))]))
+    }
+
+    await run(async () => {
+      if (editingId) {
+        await props.onUpdatePortfolio(editingId, { name: pName.trim(), base_currency: baseCcy, weights, holdings })
+      } else {
+        await props.onCreatePortfolio({ name: pName.trim(), base_currency: baseCcy, weights, holdings, source: 'user' })
+      }
+      setBuilderOpen(false)
+      setEditingId(null)
+    }, editingId ? 'Portfolio updated.' : 'Portfolio created.')
+  }
+
   const tabs: { id: WorkspaceTab; label: string }[] = [
     { id: 'workspace', label: 'My Portfolios' },
     { id: 'settings', label: 'Account' },
@@ -79,6 +210,8 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
     { id: 'preferences', label: 'Preferences' },
     { id: 'help', label: 'Help' },
   ]
+
+  const fmtMoney = (v: number) => `${baseCcy === 'USD' ? '$' : '₹'}${v.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
 
   return (
     <div className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center sm:p-4" role="dialog" aria-modal="true" aria-label="My Workspace">
@@ -125,102 +258,196 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
 
           {tab === 'workspace' && (
             <>
-              <section>
-                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                  <h3 className="text-[11px] tracking-[0.18em] uppercase text-[#D8B77A]">My Portfolios</h3>
-                  <form
-                    onSubmit={e => {
-                      e.preventDefault()
-                      if (!newName.trim()) return
-                      void run(async () => {
-                        await props.onCreatePortfolio(newName.trim(), true)
-                        setNewName('')
-                      }, 'Portfolio created.')
-                    }}
-                    className="flex items-center gap-1.5"
-                  >
-                    <input
-                      value={newName}
-                      onChange={e => setNewName(e.target.value)}
-                      placeholder="New portfolio name"
-                      className="min-h-[36px] rounded-full border border-white/12 bg-[#101014] px-3 text-xs text-[#F5F1E8] w-44"
-                    />
-                    <button type="submit" disabled={busy || !newName.trim()} className="min-h-[36px] px-3 rounded-full bg-[#D8B77A] text-[#050507] font-semibold inline-flex items-center gap-1 disabled:opacity-40">
-                      <Plus className="w-3.5 h-3.5" /> Create
-                    </button>
-                  </form>
-                </div>
-
-                {!workspace || workspace.portfolios.length === 0 ? (
-                  <div className="rounded-2xl border border-white/10 bg-[#101014] p-5 text-center space-y-3">
-                    <p className="text-[#8E919B]">No personal portfolios yet. Sample data is never forced into your account.</p>
-                    <button type="button" disabled={busy} onClick={() => void run(() => props.onCreatePortfolio('My Sample Portfolio', true), 'Sample portfolio imported.')} className="px-4 py-2 rounded-full border border-[#D8B77A]/50 text-[#D8B77A] font-semibold">
-                      Import Sample Portfolio
-                    </button>
+              {builderOpen ? (
+                <section className="rounded-2xl border border-[#D8B77A]/35 bg-[#101014] p-4 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-[11px] tracking-[0.18em] uppercase text-[#D8B77A]">
+                      {editingId ? 'Edit Portfolio' : 'Create Personal Portfolio'}
+                    </h3>
+                    <button type="button" onClick={() => setBuilderOpen(false)} className="text-[#8E919B] hover:text-[#F5F1E8]">Cancel</button>
                   </div>
-                ) : (
-                  <div className="space-y-2.5">
-                    {workspace.portfolios.map(p => (
-                      <div key={p.id} className={`rounded-2xl border p-3.5 space-y-3 ${activePortfolioId === p.id ? 'border-[#D8B77A]/55 bg-[#D8B77A]/8' : 'border-white/10 bg-[#101014]'}`}>
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="min-w-0 flex-1">
-                            {editingNameId === p.id ? (
-                              <form onSubmit={e => { e.preventDefault(); if (!draftName.trim()) return; void run(async () => { await props.onRenamePortfolio(p.id, draftName.trim()); setEditingNameId(null) }) }} className="flex gap-1.5">
-                                <input value={draftName} onChange={e => setDraftName(e.target.value)} className="rounded-lg border border-white/15 bg-[#050507] px-2 py-1 text-xs text-[#F5F1E8]" autoFocus />
-                                <button type="submit" className="text-[#D8B77A] font-semibold">Save</button>
-                              </form>
-                            ) : (
-                              <button type="button" onClick={() => props.onSelectPortfolio(p)} className="text-left">
-                                <div className="font-semibold text-[#F5F1E8]">{p.name}</div>
-                                <div className="text-[10.5px] text-[#8E919B]">{activePortfolioId === p.id ? 'Active in Universe' : 'Click to activate'}</div>
-                              </button>
-                            )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <label className="sm:col-span-2 block">
+                      <span className="text-[10.5px] text-[#8E919B] uppercase">Portfolio Name</span>
+                      <input value={pName} onChange={e => setPName(e.target.value)} placeholder="e.g., Core Indian Equity" className="mt-1 w-full min-h-[38px] rounded-xl border border-white/12 bg-[#07070A] px-3 text-xs text-[#F5F1E8]" />
+                    </label>
+                    <label className="block">
+                      <span className="text-[10.5px] text-[#8E919B] uppercase">Base Currency</span>
+                      <select value={baseCcy} onChange={e => setBaseCcy(e.target.value as 'INR' | 'USD')} className="mt-1 w-full min-h-[38px] rounded-xl border border-white/12 bg-[#07070A] px-3 text-xs text-[#F5F1E8]">
+                        <option value="INR">INR (₹)</option>
+                        <option value="USD">USD ($)</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex rounded-full border border-white/12 bg-[#07070A] p-0.5 text-[11px]">
+                      <button type="button" onClick={() => { setHoldingMode('weight'); setDraftHoldings(d => d.map(h => ({ symbol: h.symbol, mode: 'weight', weight: h.weight ?? 10 }))) }} className={`px-3 py-1 rounded-full ${holdingMode === 'weight' ? 'bg-[#D8B77A] text-[#050507] font-semibold' : 'text-[#8E919B]'}`}>Allocation Weights %</button>
+                      <button type="button" onClick={() => { setHoldingMode('quantity'); setDraftHoldings(d => d.map(h => ({ symbol: h.symbol, mode: 'quantity', quantity: h.quantity ?? 10, avg_buy_price: h.avg_buy_price }))) }} className={`px-3 py-1 rounded-full ${holdingMode === 'quantity' ? 'bg-[#D8B77A] text-[#050507] font-semibold' : 'text-[#8E919B]'}`}>Holding Quantities</button>
+                    </div>
+                    {holdingMode === 'quantity' && liveDraftValuation != null && (
+                      <div className="tabular text-[#42D6A4] font-semibold">Est. Market Value: {fmtMoney(liveDraftValuation)}</div>
+                    )}
+                    {holdingMode === 'weight' && (
+                      <div className="text-[10.5px] text-[#8E919B]">Weight-only portfolios show allocation analytics (no fabricated balances).</div>
+                    )}
+                  </div>
+
+                  {/* Asset search & quick add */}
+                  <div className="space-y-2">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-[#8E919B] absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input value={assetQuery} onChange={e => setAssetQuery(e.target.value)} placeholder="Search instruments (HDFCBANK, TCS, GOLD, TMPV…)" className="w-full min-h-[36px] rounded-full border border-white/12 bg-[#07070A] pl-9 pr-3 text-xs text-[#F5F1E8]" />
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                      {filteredAssets.map(a => {
+                        const added = draftHoldings.some(h => h.symbol === a.symbol)
+                        return (
+                          <button key={a.symbol} type="button" onClick={() => addHoldingSymbol(a.symbol)} disabled={added} className={`px-2.5 py-1 rounded-full border text-[10.5px] ${added ? 'border-[#D8B77A]/40 bg-[#D8B77A]/12 text-[#D8B77A]' : 'border-white/10 text-[#E2E3E8] hover:border-[#D8B77A]/50'}`}>
+                            {added ? '✓ ' : '+ '}{a.symbol} <span className="text-[#8E919B]">({data.latest_prices[a.symbol]?.toLocaleString() ?? '—'} {a.currency})</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Active Holdings Table */}
+                  <div className="space-y-1.5">
+                    {draftHoldings.map(h => {
+                      const meta = assets.find(a => a.symbol === h.symbol)
+                      const px = data.latest_prices[h.symbol] ?? 0
+                      return (
+                        <div key={h.symbol} className="grid grid-cols-12 items-center gap-2 rounded-xl border border-white/10 bg-[#07070A] px-3 py-2 tabular">
+                          <div className="col-span-4 min-w-0">
+                            <div className="font-semibold text-[#F5F1E8] truncate">{h.symbol}</div>
+                            <div className="text-[10px] text-[#8E919B] truncate">{px.toLocaleString()} {meta?.currency || 'INR'}</div>
                           </div>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <button type="button" onClick={() => { if (editingWeightsId === p.id) setEditingWeightsId(null); else { setEditingWeightsId(p.id); setDraftWeights({ ...p.weights }) } }} className="px-2.5 py-1 rounded-lg border border-white/10 text-[#D8B77A] hover:border-[#D8B77A]/50">
-                              {editingWeightsId === p.id ? 'Close Weights' : 'Edit Weights'}
-                            </button>
-                            <button type="button" onClick={() => { setEditingNameId(p.id); setDraftName(p.name) }} className="px-2 py-1 rounded-lg border border-white/10 text-[#8E919B] hover:text-[#F5F1E8]">Rename</button>
-                            <button type="button" disabled={busy} onClick={() => void run(() => props.onDuplicatePortfolio(p.id))} aria-label={`Duplicate ${p.name}`} className="p-1.5 rounded-lg border border-white/10 text-[#8E919B] hover:text-[#F5F1E8]"><Copy className="w-3.5 h-3.5" /></button>
-                            <button type="button" disabled={busy} onClick={() => void run(() => props.onDeletePortfolio(p.id))} aria-label={`Delete ${p.name}`} className="p-1.5 rounded-lg border border-white/10 text-[#FF657C]/80 hover:text-[#FF657C]"><Trash2 className="w-3.5 h-3.5" /></button>
+                          {holdingMode === 'weight' ? (
+                            <label className="col-span-6 flex items-center gap-1.5 justify-end">
+                              <input
+                                type="number" min={0} max={1000} step={0.5}
+                                value={h.weight ?? 0}
+                                onChange={e => setDraftHoldings(prev => prev.map(x => x.symbol === h.symbol ? { ...x, weight: Math.max(0, Number(e.target.value)) } : x))}
+                                className="w-20 text-right rounded-lg border border-white/12 bg-[#101014] px-2 py-1 text-[#D8B77A]"
+                              />
+                              <span className="text-[#8E919B]">%</span>
+                            </label>
+                          ) : (
+                            <div className="col-span-6 flex items-center gap-1.5 justify-end">
+                              <input
+                                type="number" min={0} step="any" placeholder="Qty"
+                                value={h.quantity ?? ''}
+                                onChange={e => setDraftHoldings(prev => prev.map(x => x.symbol === h.symbol ? { ...x, quantity: Math.max(0, Number(e.target.value)) } : x))}
+                                className="w-16 text-right rounded-lg border border-white/12 bg-[#101014] px-2 py-1 text-[#D8B77A]"
+                              />
+                              <input
+                                type="number" min={0} step="any" placeholder="Avg px"
+                                value={h.avg_buy_price ?? ''}
+                                onChange={e => setDraftHoldings(prev => prev.map(x => x.symbol === h.symbol ? { ...x, avg_buy_price: e.target.value ? Math.max(0, Number(e.target.value)) : undefined } : x))}
+                                className="w-20 text-right rounded-lg border border-white/12 bg-[#101014] px-2 py-1 text-[#E2E3E8]"
+                              />
+                            </div>
+                          )}
+                          <div className="col-span-2 flex justify-end">
+                            <button type="button" onClick={() => setDraftHoldings(prev => prev.filter(x => x.symbol !== h.symbol))} aria-label={`Remove ${h.symbol}`} className="p-1 text-[#FF657C]/80 hover:text-[#FF657C]"><Trash2 className="w-3.5 h-3.5" /></button>
                           </div>
                         </div>
+                      )
+                    })}
+                  </div>
 
-                        {editingWeightsId === p.id && (
-                          <div className="border-t border-white/10 pt-3 space-y-2">
-                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 tabular">
-                              {assets.map(a => (
-                                <label key={a.symbol} className="flex items-center justify-between gap-2 rounded-lg border border-white/8 bg-[#07070A] px-2.5 py-1.5">
-                                  <span className="text-[#E2E3E8] truncate">{a.symbol}</span>
-                                  <input
-                                    type="number"
-                                    min={0}
-                                    max={100}
-                                    step={0.5}
-                                    value={Number(((draftWeights[a.symbol] ?? 0) * 100).toFixed(1))}
-                                    onChange={e => setDraftWeights(prev => ({ ...prev, [a.symbol]: Math.max(0, Number(e.target.value) / 100) }))}
-                                    className="w-14 text-right bg-transparent text-[#D8B77A] outline-none"
-                                  />
-                                </label>
-                              ))}
-                            </div>
-                            <div className="flex justify-between items-center pt-1">
-                              <span className="text-[10.5px] text-[#8E919B]">Values normalize automatically to 100% on save.</span>
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => void run(async () => { await props.onUpdatePortfolioWeights(p.id, draftWeights); setEditingWeightsId(null) }, 'Weights saved.')}
-                                className="px-3.5 py-1.5 rounded-full bg-[#D8B77A] text-[#050507] font-semibold"
-                              >
-                                Save Weights
-                              </button>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/8">
+                    <span className="text-[10.5px] text-[#8E919B]">
+                      {holdingMode === 'weight' ? 'Weights auto-normalize to 100%.' : `USD instruments convert via latest USD/INR (${fx.toFixed(2)}).`}
+                    </span>
+                    <button type="button" disabled={busy} onClick={() => void submitBuilder()} className="min-h-[38px] px-5 rounded-full bg-[#D8B77A] text-[#050507] font-semibold">
+                      {editingId ? 'Save Changes' : 'Create Portfolio'}
+                    </button>
+                  </div>
+                </section>
+              ) : (
+                <section>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                    <h3 className="text-[11px] tracking-[0.18em] uppercase text-[#D8B77A]">My Portfolios</h3>
+                    <div className="flex items-center gap-2">
+                      <button type="button" disabled={busy} onClick={() => void run(() => props.onCreatePortfolio({ name: 'Sample Import', clone_sample: true, source: 'sample_import' }), 'Sample portfolio imported.')} className="min-h-[34px] px-3 rounded-full border border-white/15 text-[#E2E3E8] hover:border-[#D8B77A]/50">
+                        Import Sample
+                      </button>
+                      <button type="button" onClick={openNewBuilder} className="min-h-[34px] px-3.5 rounded-full bg-[#D8B77A] text-[#050507] font-semibold inline-flex items-center gap-1">
+                        <Plus className="w-3.5 h-3.5" /> Create Portfolio
+                      </button>
+                    </div>
+                  </div>
+
+                  {!workspace || workspace.portfolios.length === 0 ? (
+                    <div className="rounded-2xl border border-white/10 bg-[#101014] p-6 text-center space-y-3">
+                      <p className="text-[#E2E3E8] font-medium">Your personal workspace is clean.</p>
+                      <p className="text-[#8E919B] max-w-md mx-auto">No sample portfolio is forced into your account. Create your own with weights or share quantities, or explicitly import a sample template.</p>
+                      <div className="flex flex-wrap justify-center gap-2 pt-1">
+                        <button type="button" onClick={openNewBuilder} className="px-4 py-2 rounded-full bg-[#D8B77A] text-[#050507] font-semibold">Create Portfolio</button>
+                        <button type="button" disabled={busy} onClick={() => void run(() => props.onCreatePortfolio({ name: 'Sample Import', clone_sample: true, source: 'sample_import' }), 'Sample portfolio imported.')} className="px-4 py-2 rounded-full border border-[#D8B77A]/50 text-[#D8B77A] font-semibold">Import Sample Portfolio</button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {workspace.portfolios.map(p => {
+                        const isQty = (p.holdings ?? []).some(h => h.mode === 'quantity' && (h.quantity ?? 0) > 0)
+                        return (
+                          <div key={p.id} className={`rounded-2xl border p-3.5 space-y-2 ${activePortfolioId === p.id ? 'border-[#D8B77A]/55 bg-[#D8B77A]/8' : 'border-white/10 bg-[#101014]'}`}>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                {editingNameId === p.id ? (
+                                  <form onSubmit={e => { e.preventDefault(); if (!draftName.trim()) return; void run(async () => { await props.onUpdatePortfolio(p.id, { name: draftName.trim() }); setEditingNameId(null) }) }} className="flex gap-1.5">
+                                    <input value={draftName} onChange={e => setDraftName(e.target.value)} className="rounded-lg border border-white/15 bg-[#050507] px-2 py-1 text-xs text-[#F5F1E8]" autoFocus />
+                                    <button type="submit" className="text-[#D8B77A] font-semibold">Save</button>
+                                  </form>
+                                ) : (
+                                  <button type="button" onClick={() => props.onSelectPortfolio(p)} className="text-left">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span className="font-semibold text-[#F5F1E8]">{p.name}</span>
+                                      <span className="px-2 py-0.5 rounded-full text-[9.5px] border border-white/12 text-[#8E919B]">{isQty ? `Qty · ${p.base_currency || 'INR'}` : 'Weight-only'}</span>
+                                      {p.source === 'sample_import' && <span className="px-2 py-0.5 rounded-full text-[9.5px] border border-[#D8B77A]/35 text-[#D8B77A]">Sample Import</span>}
+                                    </div>
+                                    <div className="text-[10.5px] text-[#8E919B] mt-0.5">{activePortfolioId === p.id ? 'Active in My Universe' : 'Click to activate'}</div>
+                                  </button>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button type="button" onClick={() => openEditBuilder(p)} className="px-2.5 py-1 rounded-lg border border-white/10 text-[#D8B77A] hover:border-[#D8B77A]/50">Edit Holdings</button>
+                                <button type="button" onClick={() => { setEditingNameId(p.id); setDraftName(p.name) }} className="px-2 py-1 rounded-lg border border-white/10 text-[#8E919B] hover:text-[#F5F1E8]">Rename</button>
+                                <button type="button" disabled={busy} onClick={() => void run(() => props.onDuplicatePortfolio(p.id))} aria-label={`Duplicate ${p.name}`} className="p-1.5 rounded-lg border border-white/10 text-[#8E919B] hover:text-[#F5F1E8]"><Copy className="w-3.5 h-3.5" /></button>
+                                <button type="button" disabled={busy} onClick={() => void run(() => props.onDeletePortfolio(p.id))} aria-label={`Delete ${p.name}`} className="p-1.5 rounded-lg border border-white/10 text-[#FF657C]/80 hover:text-[#FF657C]"><Trash2 className="w-3.5 h-3.5" /></button>
+                              </div>
                             </div>
                           </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
+                        )
+                      })}
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {/* Watchlist */}
+              <section className="border-t border-white/8 pt-4">
+                <h3 className="text-[11px] tracking-[0.18em] uppercase text-[#D8B77A] mb-2.5">Watchlist</h3>
+                <div className="flex flex-wrap gap-1.5">
+                  {assets.map(a => {
+                    const watched = watchedSet.has(a.symbol)
+                    return (
+                      <button
+                        key={a.symbol}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void run(() => props.onToggleWatchlist(a.symbol, watched))}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] ${watched ? 'border-[#D8B77A]/55 bg-[#D8B77A]/14 text-[#D8B77A]' : 'border-white/10 text-[#8E919B] hover:text-[#F5F1E8]'}`}
+                      >
+                        <Star className={`w-3 h-3 ${watched ? 'fill-[#D8B77A]' : ''}`} />
+                        {a.symbol}
+                      </button>
+                    )
+                  })}
+                </div>
               </section>
 
               <section className="border-t border-white/8 pt-4">
@@ -317,7 +544,7 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
 
               <div className="border-t border-[#FF657C]/25 pt-4 space-y-2.5">
                 <h3 className="text-[11px] tracking-[0.18em] uppercase text-[#FF657C]">Delete Account</h3>
-                <p className="text-[#8E919B]">Permanently removes your profile, portfolios, scenarios, simulations, and preferences.</p>
+                <p className="text-[#8E919B]">Permanently removes your profile, portfolios, scenarios, simulations, watchlists, and preferences.</p>
                 {!confirmDeleteAccount ? (
                   <button type="button" onClick={() => setConfirmDeleteAccount(true)} className="min-h-[40px] px-4 rounded-full border border-[#FF657C]/45 text-[#FF657C] font-medium">Delete Account &amp; Data</button>
                 ) : (
@@ -349,55 +576,56 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
                   ))}
                 </div>
               </div>
-
-              <form onSubmit={e => {
-                e.preventDefault()
-                void run(async () => {
-                  await props.onChangePassword(user.has_password ? curPw : undefined, newPw, confirmPw)
-                  setCurPw(''); setNewPw(''); setConfirmPw('')
-                }, user.has_password ? 'Password changed and other sessions revoked.' : 'Password added to your account.')
-              }} className="border-t border-white/8 pt-4 space-y-3">
-                <h3 className="text-[11px] tracking-[0.18em] uppercase text-[#D8B77A]">
-                  {user.has_password ? 'Change Password' : 'Set a Password for Your Account'}
-                </h3>
+              <form
+                onSubmit={e => {
+                  e.preventDefault()
+                  void run(async () => {
+                    await props.onChangePassword(user.has_password ? curPw : undefined, newPw, confirmPw)
+                    setCurPw(''); setNewPw(''); setConfirmPw('')
+                  }, user.has_password ? 'Password updated. Other sessions signed out.' : 'Password set for your account.')
+                }}
+                className="border-t border-white/8 pt-4 space-y-3"
+              >
+                <h3 className="text-[11px] tracking-[0.18em] uppercase text-[#D8B77A]">{user.has_password ? 'Change Password' : 'Set a Password'}</h3>
                 {user.has_password && (
-                  <input type="password" required value={curPw} onChange={e => setCurPw(e.target.value)} placeholder="Current password" className="min-h-[42px] w-full rounded-xl border border-white/12 bg-[#101014] px-3 text-[#F5F1E8]" />
+                  <input type="password" value={curPw} onChange={e => setCurPw(e.target.value)} placeholder="Current password" required className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#101014] px-3 text-sm text-[#F5F1E8]" />
                 )}
-                <input type="password" required value={newPw} onChange={e => setNewPw(e.target.value)} placeholder="New password (10+ chars, upper, lower, number)" className="min-h-[42px] w-full rounded-xl border border-white/12 bg-[#101014] px-3 text-[#F5F1E8]" />
-                <input type="password" required value={confirmPw} onChange={e => setConfirmPw(e.target.value)} placeholder="Confirm new password" className="min-h-[42px] w-full rounded-xl border border-white/12 bg-[#101014] px-3 text-[#F5F1E8]" />
-                <button type="submit" disabled={busy} className="min-h-[42px] px-5 rounded-full bg-[#D8B77A] text-[#050507] font-semibold">
-                  {user.has_password ? 'Update Password' : 'Set Password'}
+                <input type="password" value={newPw} onChange={e => setNewPw(e.target.value)} placeholder="New password (10+ chars, Aa1)" required className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#101014] px-3 text-sm text-[#F5F1E8]" />
+                <input type="password" value={confirmPw} onChange={e => setConfirmPw(e.target.value)} placeholder="Confirm new password" required className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#101014] px-3 text-sm text-[#F5F1E8]" />
+                <button type="submit" disabled={busy} className="min-h-[40px] px-5 rounded-full bg-[#D8B77A] text-[#050507] font-semibold">
+                  {user.has_password ? 'Update Password' : 'Save Password'}
                 </button>
               </form>
             </div>
           )}
 
-          {tab === 'preferences' && (
+          {tab === 'preferences' && workspace && (
             <div className="space-y-4">
-              <h3 className="text-[11px] tracking-[0.18em] uppercase text-[#D8B77A]">Default Simulation Settings</h3>
+              <h3 className="text-[11px] tracking-[0.18em] uppercase text-[#D8B77A]">Simulation Defaults</h3>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label className="flex flex-col gap-1">
-                  <span className="text-[#8E919B]">Default Model</span>
+                <label className="block">
+                  <span className="text-[#8E919B] block mb-1.5">Default Model</span>
                   <select
-                    value={workspace?.preferences.default_model || 'student_t'}
+                    value={workspace.preferences.default_model}
                     onChange={e => void run(() => props.onUpdatePreferences({ default_model: e.target.value as 'gbm' | 'student_t' | 'garch' }), 'Preferences saved.')}
-                    className="min-h-[42px] rounded-xl border border-white/12 bg-[#101014] px-3 text-[#F5F1E8]"
+                    className="w-full min-h-[40px] rounded-xl border border-white/12 bg-[#101014] px-3 text-[#F5F1E8]"
                   >
-                    <option value="student_t">Student-t (df=5)</option>
-                    <option value="gbm">GBM</option>
+                    <option value="student_t">Student-t (fat tails)</option>
+                    <option value="gbm">GBM (Gaussian)</option>
                     <option value="garch">GARCH(1,1)</option>
                   </select>
                 </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[#8E919B]">Default Horizon</span>
+                <label className="block">
+                  <span className="text-[#8E919B] block mb-1.5">Default Horizon</span>
                   <select
-                    value={workspace?.preferences.default_horizon || 252}
+                    value={workspace.preferences.default_horizon}
                     onChange={e => void run(() => props.onUpdatePreferences({ default_horizon: Number(e.target.value) }), 'Preferences saved.')}
-                    className="min-h-[42px] rounded-xl border border-white/12 bg-[#101014] px-3 text-[#F5F1E8]"
+                    className="w-full min-h-[40px] rounded-xl border border-white/12 bg-[#101014] px-3 text-[#F5F1E8]"
                   >
-                    <option value={63}>63 days</option>
-                    <option value={126}>126 days</option>
-                    <option value={252}>252 days</option>
+                    <option value={63}>63 days (3M)</option>
+                    <option value={126}>126 days (6M)</option>
+                    <option value={252}>252 days (1Y)</option>
+                    <option value={504}>504 days (2Y)</option>
                   </select>
                 </label>
               </div>
@@ -405,17 +633,16 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
           )}
 
           {tab === 'help' && (
-            <div className="space-y-4">
-              <h3 className="text-[11px] tracking-[0.18em] uppercase text-[#D8B77A]">Guided Walkthrough</h3>
-              <p className="text-[#C8CBD3] leading-relaxed">
-                Replay the interactive product walkthrough using isolated sample data. Your personal portfolios and saved analyses are never modified or deleted.
-              </p>
-              <button type="button" onClick={() => { onClose(); props.onStartWalkthrough() }} className="min-h-[42px] px-5 rounded-full bg-[#D8B77A] text-[#050507] font-semibold inline-flex items-center gap-2">
-                <Compass className="w-4 h-4" /> Start Guided Walkthrough
-              </button>
-              <p className="text-[11px] text-[#8E919B] pt-3 border-t border-white/8">
-                CHRONOS uses offline calibrated synthetic sample data (seed 2026) for demonstration and educational research. It is not regulated financial advice.
-              </p>
+            <div className="space-y-4 text-[#C6C9D2] leading-relaxed">
+              <div className="rounded-2xl border border-[#D8B77A]/25 bg-[#D8B77A]/8 p-4 space-y-2">
+                <div className="font-semibold text-[#F5F1E8]">Guided Walkthrough</div>
+                <p>Explore the isolated sample simulation walkthrough anytime. It never modifies or deletes your personal portfolios.</p>
+                <button type="button" onClick={() => { onClose(); props.onStartWalkthrough() }} className="mt-1 inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#D8B77A] text-[#050507] font-semibold">
+                  <Compass className="w-3.5 h-3.5" /> Start Guided Walkthrough
+                </button>
+              </div>
+              <p><strong>Real Market Data Disclosure:</strong> Historical prices are sourced from Yahoo Finance Chart v8 (daily adjusted/close, EOD). Not real-time streaming quotes. Stress scenarios and network contagion remain hypothetical models for educational research.</p>
+              <p><strong>Account Privacy:</strong> Signing in does not connect to any brokerage or bank account. Only portfolios you create are stored inside your isolated workspace.</p>
             </div>
           )}
         </div>
