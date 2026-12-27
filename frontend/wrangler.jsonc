@@ -13,16 +13,12 @@
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*"]
-  }
-  // To enable multi-user persistence on Cloudflare D1, create a database with:
-  //   npx wrangler d1 create chronos-db
-  //   npx wrangler d1 migrations apply chronos-db --remote
-  // Then uncomment and set database_id below:
-  // "d1_databases": [
-  //   {
-  //     "binding": "DB",
-  //     "database_name": "chronos-db",
-  //     "database_id": "REPLACE_WITH_D1_DATABASE_ID"
-  //   }
-  // ]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "chronos-db",
+      "database_id": "10e402c4-f293-4305-99c2-c676f6cd4f2c"
+    }
+  ]
 }
