@@ -14,6 +14,10 @@
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*"]
   },
+  "vars": {
+    "FRONTEND_URL": "https://chronos.krishkake69.workers.dev",
+    "GOOGLE_REDIRECT_URI": "https://chronos.krishkake69.workers.dev/api/auth/google/callback"
+  },
   "d1_databases": [
     {
       "binding": "DB",
