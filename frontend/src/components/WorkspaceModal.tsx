@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react'
-import { CheckCircle2, Compass, Copy, Download, LogOut, Plus, Search, Shield, Star, Trash2, X } from 'lucide-react'
+import { useMemo, useRef, useState } from 'react'
+import { CheckCircle2, Compass, Copy, Download, LogOut, Plus, Search, Shield, Sparkles, Star, Trash2, Upload, X } from 'lucide-react'
+import { STARTER_TEMPLATES, parseBrokerCsv, parsePlainEnglishPortfolio } from '../intake'
 import type {
   AssetMeta,
   DatasetSummary,
@@ -65,6 +66,9 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
   const [holdingMode, setHoldingMode] = useState<'weight' | 'quantity'>('weight')
   const [assetQuery, setAssetQuery] = useState('')
   const [draftHoldings, setDraftHoldings] = useState<HoldingInput[]>([])
+  const [pasteInput, setPasteInput] = useState('')
+  const [intakeNote, setIntakeNote] = useState<string | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   // Account & Security state
   const [displayName, setDisplayName] = useState(user.name)
@@ -82,6 +86,7 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
 
   const watchedSet = useMemo(() => new Set((workspace?.watchlists ?? []).map(w => w.symbol)), [workspace?.watchlists])
   const fx = data.latest_prices.USDINR || 1
+  const assetCurrencies = useMemo(() => Object.fromEntries(assets.map(a => [a.symbol, a.currency])), [assets])
   const filteredAssets = useMemo(() => {
     const q = assetQuery.trim().toLowerCase()
     return assets.filter(a => !q || a.symbol.toLowerCase().includes(q) || a.name.toLowerCase().includes(q) || a.sector.toLowerCase().includes(q))
@@ -125,9 +130,43 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
       { symbol: 'TCS', mode: 'weight', weight: 35 },
       { symbol: 'GOLD', mode: 'weight', weight: 25 },
     ])
+    setPasteInput('')
+    setIntakeNote(null)
     setBuilderOpen(true)
     setErr(null)
     setMsg(null)
+  }
+
+  const handleCsvFile = (file: File | undefined) => {
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = () => {
+      const text = typeof reader.result === 'string' ? reader.result : ''
+      const res = parseBrokerCsv(text)
+      setIntakeNote(res.summary)
+      if (res.holdings.length > 0) {
+        setHoldingMode(res.mode)
+        setDraftHoldings(res.holdings)
+        if (!pName.trim()) setPName(file.name.replace(/\.[^.]+$/, '').slice(0, 48) || 'Imported Portfolio')
+        setErr(null)
+      } else {
+        setErr(res.summary)
+      }
+    }
+    reader.readAsText(file)
+  }
+
+  const handleParsePaste = () => {
+    const res = parsePlainEnglishPortfolio(pasteInput, data.latest_prices, assetCurrencies, fx)
+    setIntakeNote(res.summary)
+    if (res.holdings.length > 0) {
+      setHoldingMode(res.mode)
+      setDraftHoldings(res.holdings)
+      if (!pName.trim()) setPName('My Portfolio')
+      setErr(null)
+    } else {
+      setErr(res.summary)
+    }
   }
 
   const openEditBuilder = (p: SavedPortfolio) => {
@@ -294,6 +333,49 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
                     )}
                   </div>
 
+                  {/* Zero-effort Quick Import: Broker CSV or Plain-English Paste */}
+                  <div className="rounded-xl border border-dashed border-[#D8B77A]/35 bg-[#07070A] p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[10.5px] tracking-[0.14em] uppercase text-[#D8B77A] inline-flex items-center gap-1.5">
+                        <Sparkles className="w-3 h-3" /> Quick Import (100% browser-side)
+                      </span>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept=".csv,.txt"
+                        className="hidden"
+                        onChange={e => { handleCsvFile(e.target.files?.[0]); e.target.value = '' }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="px-3 py-1 rounded-full border border-[#D8B77A]/45 text-[#D8B77A] text-[10.5px] font-medium inline-flex items-center gap-1.5 hover:bg-[#D8B77A]/12"
+                      >
+                        <Upload className="w-3 h-3" /> Upload Broker CSV
+                      </button>
+                    </div>
+                    <div className="flex gap-1.5">
+                      <input
+                        value={pasteInput}
+                        onChange={e => setPasteInput(e.target.value)}
+                        placeholder='Paste: "50 HDFCBANK, 20 TCS, 100 ITC" or "40% Reliance, 40% ICICI, 20% Gold"'
+                        className="flex-1 min-w-0 min-h-[34px] rounded-full border border-white/12 bg-[#101014] px-3 text-[11px] text-[#F5F1E8]"
+                      />
+                      <button
+                        type="button"
+                        disabled={!pasteInput.trim()}
+                        onClick={handleParsePaste}
+                        className="shrink-0 min-h-[34px] px-3.5 rounded-full bg-white/10 text-[#F5F1E8] text-[11px] font-medium hover:bg-[#D8B77A] hover:text-[#050507] disabled:opacity-40"
+                      >
+                        Parse
+                      </button>
+                    </div>
+                    {intakeNote && <div className="text-[10.5px] text-[#68E3B9]">{intakeNote}</div>}
+                    <div className="text-[10px] text-[#8E919B]">
+                      Supports Zerodha Kite, Groww, Upstox &amp; generic CSVs. Raw files stay inside your browser.
+                    </div>
+                  </div>
+
                   {/* Asset search & quick add */}
                   <div className="space-y-2">
                     <div className="relative">
@@ -381,12 +463,33 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
                   </div>
 
                   {!workspace || workspace.portfolios.length === 0 ? (
-                    <div className="rounded-2xl border border-white/10 bg-[#101014] p-6 text-center space-y-3">
-                      <p className="text-[#E2E3E8] font-medium">Your personal workspace is clean.</p>
-                      <p className="text-[#8E919B] max-w-md mx-auto">No sample portfolio is forced into your account. Create your own with weights or share quantities, or explicitly import a sample template.</p>
-                      <div className="flex flex-wrap justify-center gap-2 pt-1">
-                        <button type="button" onClick={openNewBuilder} className="px-4 py-2 rounded-full bg-[#D8B77A] text-[#050507] font-semibold">Create Portfolio</button>
+                    <div className="rounded-2xl border border-white/10 bg-[#101014] p-6 text-center space-y-4">
+                      <div className="space-y-1.5">
+                        <p className="text-[#E2E3E8] font-medium">Start in one click — no manual typing required.</p>
+                        <p className="text-[#8E919B] max-w-md mx-auto">Upload a broker CSV, paste holdings in plain English, or pick a ready-made Indian portfolio template below.</p>
+                      </div>
+                      <div className="flex flex-wrap justify-center gap-2">
+                        <button type="button" onClick={openNewBuilder} className="px-4 py-2 rounded-full bg-[#D8B77A] text-[#050507] font-semibold inline-flex items-center gap-1.5">
+                          <Upload className="w-3.5 h-3.5" /> CSV / Paste / Build
+                        </button>
                         <button type="button" disabled={busy} onClick={() => void run(() => props.onCreatePortfolio({ name: 'Sample Import', clone_sample: true, source: 'sample_import' }), 'Sample portfolio imported.')} className="px-4 py-2 rounded-full border border-[#D8B77A]/50 text-[#D8B77A] font-semibold">Import Sample Portfolio</button>
+                      </div>
+                      <div className="border-t border-white/8 pt-4 space-y-2 text-left">
+                        <div className="text-[10px] tracking-[0.18em] uppercase text-[#8E919B] text-center">1-Click Starter Archetypes</div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {STARTER_TEMPLATES.map(tpl => (
+                            <button
+                              key={tpl.id}
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void run(() => props.onCreatePortfolio({ name: tpl.name, base_currency: 'INR', weights: tpl.weights, source: 'sample_import' }), `Created "${tpl.name}".`)}
+                              className="rounded-xl border border-white/10 bg-[#07070A] p-3 text-left hover:border-[#D8B77A]/50 transition"
+                            >
+                              <div className="font-medium text-[#F5F1E8]">{tpl.name}</div>
+                              <div className="text-[10.5px] text-[#8E919B] mt-0.5">{tpl.subtitle}</div>
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     </div>
                   ) : (
@@ -423,6 +526,22 @@ export function WorkspaceModal(props: WorkspaceModalProps) {
                           </div>
                         )
                       })}
+                    </div>
+                  )}
+                  {workspace && workspace.portfolios.length > 0 && (
+                    <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10px] text-[#8E919B] uppercase tracking-wider mr-1">Quick Add Template:</span>
+                      {STARTER_TEMPLATES.map(tpl => (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void run(() => props.onCreatePortfolio({ name: tpl.name, base_currency: 'INR', weights: tpl.weights, source: 'sample_import' }), `Added "${tpl.name}".`)}
+                          className="px-2.5 py-1 rounded-full border border-white/10 bg-[#07070A] text-[10.5px] text-[#C6C9D2] hover:border-[#D8B77A]/50 hover:text-[#D8B77A]"
+                        >
+                          + {tpl.name}
+                        </button>
+                      ))}
                     </div>
                   )}
                 </section>

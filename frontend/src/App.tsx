@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   BookmarkPlus,
   BookOpen,
@@ -14,6 +15,7 @@ import {
   HelpCircle,
   LogOut,
   MoreHorizontal,
+  Printer,
   RefreshCw,
   Settings,
   Shield,
@@ -23,7 +25,7 @@ import {
   X,
 } from 'lucide-react'
 import { api, setCsrfToken } from './api'
-import { computePortfolioAnalytics } from './quant'
+import { SCENARIO_CATALOG, computePortfolioAnalytics, computeScenarioLocally } from './quant'
 import { AuthModal, LegalModal, type AuthMode } from './components/AuthModal'
 import {
   AllocationBarChart,
@@ -339,14 +341,167 @@ export default function App() {
 
   // Authenticated workspace mutations
   const activePortfolio = workspace?.portfolios.find(p => p.id === activePortfolioId) ?? null
-  const activeAnalytics = data && (activePortfolio || !authStatus.authenticated)
+  const activePortfolioWeights = activePortfolio?.weights ?? weights
+  const hasUsablePortfolio = !authStatus.authenticated || Boolean(activePortfolio)
+  const activeAnalytics = data && hasUsablePortfolio
     ? computePortfolioAnalytics(
         data,
-        activePortfolio?.weights ?? weights,
+        activePortfolioWeights,
         activePortfolio?.holdings ?? [],
         activePortfolio?.base_currency ?? 'INR'
       )
     : null
+
+  const fmtMoney = (v: number, signed = false) => {
+    const sym = (activeAnalytics?.baseCurrency ?? 'INR') === 'USD' ? '$' : '₹'
+    const abs = Math.abs(v).toLocaleString('en-IN', { maximumFractionDigits: 0 })
+    if (signed) return `${v < 0 ? '-' : '+'}${sym}${abs}`
+    return `${sym}${abs}`
+  }
+
+  // Zero-click: rank all 7 macro scenarios silently against the active portfolio
+  const rankedScenarios = useMemo(() => {
+    if (!data || !hasUsablePortfolio) return []
+    return SCENARIO_CATALOG
+      .map(cat => computeScenarioLocally(data, cat.shocks, activePortfolioWeights, cat.id, cat.name, cat.description))
+      .sort((a, b) => a.portfolio_total_pct - b.portfolio_total_pct)
+  }, [data, activePortfolioWeights, hasUsablePortfolio])
+
+  const biggestVulnerability = rankedScenarios[0] ?? null
+
+  // Zero-click: detect sector concentration (> 40%)
+  const concentrationAlert = useMemo(() => {
+    if (!data || !hasUsablePortfolio) return null
+    const sectorTotals: Record<string, number> = {}
+    for (const a of data.assets) {
+      const w = activePortfolioWeights[a.symbol] ?? 0
+      if (w > 0) sectorTotals[a.sector] = (sectorTotals[a.sector] ?? 0) + w
+    }
+    const entries = Object.entries(sectorTotals).sort((a, b) => b[1] - a[1])
+    if (!entries.length || entries[0][1] < 0.40) return null
+    return { sector: entries[0][0], pct: entries[0][1] * 100 }
+  }, [data, activePortfolioWeights, hasUsablePortfolio])
+
+  // Real historical milestones computed from actual loaded NIFTY50 prices
+  const historicalMarkers = useMemo(() => {
+    if (!data || !data.dates.length) return null
+    const nifty = data.prices.NIFTY50 ?? data.prices[data.symbols[0]] ?? []
+    if (nifty.length < 30) return null
+    let peakIdx = 0, runPeak = nifty[0], runPeakIdx = 0, ddIdx = 0, maxDd = 0
+    for (let i = 0; i < nifty.length; i++) {
+      if (nifty[i] > nifty[peakIdx]) peakIdx = i
+      if (nifty[i] > runPeak) { runPeak = nifty[i]; runPeakIdx = i }
+      const dd = (nifty[i] - runPeak) / runPeak
+      if (dd < maxDd) { maxDd = dd; ddIdx = i }
+    }
+    let volIdx = 20, maxVol = -1
+    for (let i = 20; i < nifty.length; i++) {
+      let sum = 0
+      const rs: number[] = []
+      for (let k = i - 19; k <= i; k++) {
+        const r = Math.log(nifty[k] / Math.max(1e-9, nifty[k - 1]))
+        rs.push(r); sum += r
+      }
+      const mean = sum / 20
+      const v = rs.reduce((s, r) => s + (r - mean) ** 2, 0) / 19
+      if (v > maxVol) { maxVol = v; volIdx = i }
+    }
+    return {
+      peakIdx,
+      ddIdx,
+      ddPct: maxDd * 100,
+      volIdx,
+      runPeakIdx,
+      latestIdx: data.dates.length - 1,
+    }
+  }, [data])
+
+  // Clamp replayIdx when real market data loads (prevents pointing past array length)
+  useEffect(() => {
+    if (data && data.trading_days > 0) {
+      setReplayIdx(cur => (cur >= data.trading_days ? data.trading_days - 1 : cur))
+    }
+  }, [data])
+
+  // Zero-click auto-run when opening analytical tabs so users never hit blank states
+  useEffect(() => {
+    if (!data || busy || !hasUsablePortfolio) return
+    if (view === 'futures' && !sim) void runSim()
+    else if (view === 'optimizer' && !opt) void runOpt()
+    else if (view === 'backtest' && !bt) void runBacktest()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, data, hasUsablePortfolio, sim, opt, bt])
+
+  const handleApplyOptimizedPortfolio = async () => {
+    if (!comparedProfile) return
+    if (authStatus.authenticated) {
+      try {
+        await handleCreatePortfolio({
+          name: `${comparedProfile.name} (Optimized)`.slice(0, 80),
+          base_currency: activePortfolio?.base_currency ?? 'INR',
+          weights: comparedProfile.weights,
+          source: 'user',
+        })
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Failed to save optimized portfolio.')
+      }
+    } else {
+      setWeights(comparedProfile.weights)
+      setSim(null)
+      setOpt(null)
+      const sc = await api.runScenario({ scenario_id: scenario?.scenario_id ?? 'combined_macro', weights: comparedProfile.weights })
+      setScenario(sc)
+      setContagionStep(sc.contagion_timeline.length - 1)
+      showNotice(`Applied ${comparedProfile.name} weights.`)
+    }
+  }
+
+  const handlePrintRiskReport = () => {
+    if (!data) return
+    const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+    const portfolioLabel = activePortfolio?.name ?? (authStatus.authenticated ? 'Personal Workspace' : 'Sample Workspace')
+    const mvRow = activeAnalytics?.marketValue != null
+      ? `<tr><td>Estimated Market Value</td><td>${esc(fmtMoney(activeAnalytics.marketValue))}</td></tr>`
+      : `<tr><td>Portfolio Basis</td><td>Weight-only allocation (no cash balance assumed)</td></tr>`
+    const simRows = sim
+      ? `<tr><td>Expected Annual Return (${esc(sim.model.toUpperCase())})</td><td>${esc(pct(sim.expected_return_annual))}</td></tr>
+         <tr><td>VaR (95%)</td><td>${(sim.var_95 * 100).toFixed(1)}%${activeAnalytics?.marketValue != null ? ` (${esc(fmtMoney(-sim.var_95 * activeAnalytics.marketValue, true))})` : ''}</td></tr>
+         <tr><td>CVaR (95%)</td><td>${(sim.cvar_95 * 100).toFixed(1)}%${activeAnalytics?.marketValue != null ? ` (${esc(fmtMoney(-sim.cvar_95 * activeAnalytics.marketValue, true))})` : ''}</td></tr>`
+      : ''
+    const vulnRows = rankedScenarios.slice(0, 5)
+      .map(s => `<tr><td>${esc(s.name)}</td><td>${esc(pctRaw(s.portfolio_total_pct))}${activeAnalytics?.marketValue != null ? ` (${esc(fmtMoney((s.portfolio_total_pct / 100) * activeAnalytics.marketValue, true))})` : ''}</td></tr>`)
+      .join('')
+    const topHoldings = data.assets
+      .map(a => ({ symbol: a.symbol, sector: a.sector, w: activePortfolioWeights[a.symbol] ?? 0 }))
+      .filter(h => h.w > 0.005)
+      .sort((a, b) => b.w - a.w)
+      .map(h => `<tr><td>${esc(h.symbol)}</td><td>${esc(h.sector)}</td><td>${(h.w * 100).toFixed(1)}%</td></tr>`)
+      .join('')
+
+    const html = `<!doctype html><html><head><title>CHRONOS Risk Report — ${esc(portfolioLabel)}</title>
+      <style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:760px;margin:32px auto;color:#111;padding:0 20px;line-height:1.5}
+      h1{font-size:24px;margin:0}h2{font-size:13px;text-transform:uppercase;letter-spacing:.12em;color:#666;margin-top:28px;border-bottom:1px solid #ddd;padding-bottom:6px}
+      table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}td,th{text-align:left;padding:7px 8px;border-bottom:1px solid #eee}
+      .meta{font-size:12px;color:#555;margin-top:4px}.note{font-size:11px;color:#666;margin-top:28px;border-top:1px solid #ddd;padding-top:10px}</style></head>
+      <body><h1>CHRONOS — Portfolio Risk Summary</h1>
+      <div class="meta"><strong>${esc(portfolioLabel)}</strong> · Data: ${esc(data.data_status || 'Latest Available Close')} (${esc(data.provider || 'Yahoo Finance Chart v8')}, ${esc(data.start_date)} to ${esc(data.end_date)})</div>
+      <h2>Key Metrics</h2><table>${mvRow}
+      <tr><td>Annualized Volatility</td><td>${activeAnalytics ? (activeAnalytics.annualVol * 100).toFixed(1) + '%' : '—'}</td></tr>
+      <tr><td>Historical Max Drawdown</td><td>${activeAnalytics ? (activeAnalytics.maxDrawdown * 100).toFixed(1) + '%' : '—'}</td></tr>
+      ${simRows}</table>
+      <h2>Top Macro Vulnerabilities (Hypothetical)</h2><table><tr><th>Scenario</th><th>Impact</th></tr>${vulnRows}</table>
+      <h2>Holdings Breakdown</h2><table><tr><th>Symbol</th><th>Sector</th><th>Weight</th></tr>${topHoldings}</table>
+      <div class="note">Educational research output. Historical prices are daily EOD adjusted/close observations (not real-time). Stress scenarios and contagion paths are hypothetical models and not forecasts or investment advice.</div>
+      </body></html>`
+
+    const win = window.open('', '_blank', 'width=840,height=760')
+    if (!win) { showNotice('Allow pop-ups to print the risk report.'); return }
+    win.document.open()
+    win.document.write(html)
+    win.document.close()
+    win.focus()
+    win.print()
+  }
 
   const handleCreatePortfolio = async (payload: {
     name: string
@@ -808,7 +963,22 @@ export default function App() {
               </div>
             </div>
 
-            {universeMode === 'my' && authStatus.authenticated && !activePortfolio ? (
+            {universeMode === 'my' && !authStatus.authenticated ? (
+              <div className="flex-1 min-h-0 flex items-center justify-center p-6 text-center">
+                <div className="max-w-md space-y-4 spatial-panel rounded-3xl p-7">
+                  <div className="text-[10.5px] tracking-[0.2em] uppercase text-[#D8B77A]">My Universe · Personal Workspace</div>
+                  <h2 className="font-display text-3xl text-[#F5F1E8]">Sign in to track your portfolio</h2>
+                  <p className="text-xs text-[#8E919B] leading-relaxed">
+                    Import a broker CSV, paste holdings in plain English, or pick a 1-click starter profile — saved privately in your isolated workspace.
+                  </p>
+                  <div className="flex flex-wrap justify-center gap-2 pt-1 text-xs">
+                    <button type="button" onClick={() => { setAuthError(null); setAuthMode('login'); setAuthModalOpen(true) }} className="min-h-[40px] px-5 rounded-full bg-[#D8B77A] text-[#050507] font-semibold">Sign in</button>
+                    <button type="button" onClick={() => { setAuthError(null); setAuthMode('register'); setAuthModalOpen(true) }} className="min-h-[40px] px-4 rounded-full border border-[#D8B77A]/45 text-[#D8B77A] font-medium">Create account</button>
+                    <button type="button" onClick={() => setUniverseMode('market')} className="min-h-[40px] px-4 rounded-full border border-white/15 text-[#F5F1E8]">Market Universe</button>
+                  </div>
+                </div>
+              </div>
+            ) : universeMode === 'my' && authStatus.authenticated && !activePortfolio ? (
               <div className="flex-1 min-h-0 flex items-center justify-center p-6 text-center">
                 <div className="max-w-md space-y-4 spatial-panel rounded-3xl p-7">
                   <div className="text-[10.5px] tracking-[0.2em] uppercase text-[#D8B77A]">My Universe · Clean Workspace</div>
@@ -842,7 +1012,7 @@ export default function App() {
             )}
 
             {/* Desktop Editorial Callout / Personalized Greeting */}
-            {view === 'overview' && !(universeMode === 'my' && authStatus.authenticated && !activePortfolio) && (
+            {view === 'overview' && !(universeMode === 'my' && !activePortfolio) && (
               <div className="pointer-events-none hidden lg:block absolute bottom-24 left-7 z-20 max-w-md">
                 <div className="text-[10.5px] tracking-[0.22em] text-[#D8B77A] uppercase mb-1.5">
                   {authStatus.authenticated
@@ -852,13 +1022,30 @@ export default function App() {
                 <h1 className="font-display text-4xl leading-[1.08] text-[#F5F1E8]">
                   See risk before it spreads.
                 </h1>
+                {(biggestVulnerability || concentrationAlert) && (
+                  <div className="mt-3 flex flex-wrap gap-1.5 text-[10.5px]">
+                    {biggestVulnerability && (
+                      <button
+                        type="button"
+                        onClick={() => { setCustomShock(biggestVulnerability.shocks); void runScenario(biggestVulnerability.scenario_id); setView('scenario') }}
+                        className="pointer-events-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[#FF657C]/35 bg-[#FF657C]/10 text-[#FF99A8] hover:bg-[#FF657C]/18"
+                      >
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        <span>Top Risk: {biggestVulnerability.name} ({pctRaw(biggestVulnerability.portfolio_total_pct, 1)})</span>
+                      </button>
+                    )}
+                    {concentrationAlert && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-[#FBBF24]/35 bg-[#FBBF24]/10 text-[#FBBF24]">
+                        {concentrationAlert.pct.toFixed(0)}% in {concentrationAlert.sector}
+                      </span>
+                    )}
+                  </div>
+                )}
                 <div className="mt-4 flex items-center gap-6 tabular">
                   {activeAnalytics?.marketValue != null && (
                     <div>
                       <div className="text-[10px] tracking-widest text-[#8E919B] uppercase">Market Value</div>
-                      <div className="text-xl font-semibold text-[#F5F1E8]">
-                        {activeAnalytics.baseCurrency === 'USD' ? '$' : '₹'}{activeAnalytics.marketValue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
-                      </div>
+                      <div className="text-xl font-semibold text-[#F5F1E8]">{fmtMoney(activeAnalytics.marketValue)}</div>
                     </div>
                   )}
                   <div>
@@ -881,13 +1068,23 @@ export default function App() {
                             : '—'}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setView('scenario')}
-                    className="pointer-events-auto inline-flex items-center gap-1 text-xs text-[#D8B77A] hover:underline"
-                  >
-                    Scenario Lab <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="pointer-events-auto flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setView('scenario')}
+                      className="inline-flex items-center gap-1 text-xs text-[#D8B77A] hover:underline"
+                    >
+                      Scenario Lab <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handlePrintRiskReport}
+                      aria-label="Print risk report"
+                      className="inline-flex items-center gap-1 text-[11px] text-[#8E919B] hover:text-[#F5F1E8]"
+                    >
+                      <Printer className="w-3.5 h-3.5" /> Report
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -949,7 +1146,7 @@ export default function App() {
           <div className="shrink-0 md:hidden border-t border-white/8 bg-[#09090D] px-4 py-2.5 flex items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-[9.5px] tracking-[0.16em] text-[#D8B77A] uppercase truncate">
-                {scenario?.name ?? 'Sample Scenario'} · Synthetic
+                {scenario?.name ?? 'Scenario'} · {data.data_status || (data.is_synthetic ? 'Sample' : 'EOD Real')}
               </div>
               <div className="flex items-baseline gap-2.5 tabular mt-0.5">
                 <span className={`text-base font-semibold ${(scenario?.portfolio_total_pct ?? 0) < 0 ? 'text-[#FF657C]' : 'text-[#42D6A4]'}`}>
@@ -980,26 +1177,45 @@ export default function App() {
                       <div className="text-[10.5px] tracking-[0.22em] text-[#D8B77A] uppercase">Experiment Control Room</div>
                       <h1 className="font-display text-3xl mt-1">Scenario Lab</h1>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleSaveCurrentScenario()}
-                      className="min-h-[36px] px-3 rounded-full border border-white/15 bg-white/5 text-[11px] inline-flex items-center gap-1.5 text-[#F5F1E8] hover:border-[#D8B77A]/50"
-                    >
-                      <BookmarkPlus className="w-3.5 h-3.5 text-[#D8B77A]" /> Save
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handlePrintRiskReport}
+                        className="min-h-[36px] px-3 rounded-full border border-white/15 bg-white/5 text-[11px] inline-flex items-center gap-1.5 text-[#F5F1E8] hover:border-[#D8B77A]/50"
+                      >
+                        <Printer className="w-3.5 h-3.5 text-[#8E919B]" /> Report
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveCurrentScenario()}
+                        className="min-h-[36px] px-3 rounded-full border border-white/15 bg-white/5 text-[11px] inline-flex items-center gap-1.5 text-[#F5F1E8] hover:border-[#D8B77A]/50"
+                      >
+                        <BookmarkPlus className="w-3.5 h-3.5 text-[#D8B77A]" /> Save
+                      </button>
+                    </div>
                   </div>
                   <div className="flex flex-col divide-y divide-white/8">
-                    {catalog.map(c => (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => { setCustomShock(c.shocks); void runScenario(c.id) }}
-                        className={`text-left py-3 transition ${scenario?.scenario_id === c.id ? 'text-[#D8B77A]' : 'text-[#F5F1E8]/80 hover:text-[#F5F1E8]'}`}
-                      >
-                        <div className="text-sm font-medium">{c.name}</div>
-                        <div className="text-[11px] text-[#8E919B] mt-0.5">{c.description}</div>
-                      </button>
-                    ))}
+                    {catalog.map(c => {
+                      const pre = rankedScenarios.find(r => r.scenario_id === c.id)
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => { setCustomShock(c.shocks); void runScenario(c.id) }}
+                          className={`text-left py-3 transition flex items-start justify-between gap-3 ${scenario?.scenario_id === c.id ? 'text-[#D8B77A]' : 'text-[#F5F1E8]/80 hover:text-[#F5F1E8]'}`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium">{c.name}</div>
+                            <div className="text-[11px] text-[#8E919B] mt-0.5">{c.description}</div>
+                          </div>
+                          {pre && (
+                            <span className={`shrink-0 tabular text-xs font-semibold ${pre.portfolio_total_pct < 0 ? 'text-[#FF657C]' : 'text-[#42D6A4]'}`}>
+                              {pctRaw(pre.portfolio_total_pct, 1)}
+                            </span>
+                          )}
+                        </button>
+                      )
+                    })}
                   </div>
                   <div className="editorial-rule pt-4 flex flex-col gap-3">
                     {([
@@ -1047,6 +1263,11 @@ export default function App() {
                         <div className={`font-display text-5xl ${scenario.portfolio_total_pct < 0 ? 'text-[#FF657C]' : 'text-[#42D6A4]'}`}>
                           {pctRaw(scenario.portfolio_total_pct)}
                         </div>
+                        {activeAnalytics?.marketValue != null && (
+                          <div className={`text-sm font-semibold mt-0.5 ${scenario.portfolio_total_pct < 0 ? 'text-[#FF8799]' : 'text-[#68E3B9]'}`}>
+                            {fmtMoney((scenario.portfolio_total_pct / 100) * activeAnalytics.marketValue, true)} est.
+                          </div>
+                        )}
                         <div className="text-[11px] text-[#8E919B] mt-1">
                           Direct {pctRaw(scenario.portfolio_first_order_pct)} · Cascade {pctRaw(scenario.portfolio_cascading_pct)}
                         </div>
@@ -1119,16 +1340,17 @@ export default function App() {
                   <>
                     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-6 tabular pb-4 border-b border-white/10">
                       {[
-                        ['Expected Return', pct(sim.expected_return_annual), 'text-[#42D6A4]'],
-                        ['Volatility', `${(sim.volatility_annual * 100).toFixed(1)}%`, 'text-[#F5F1E8]'],
-                        ['Sharpe', sim.sharpe_ratio.toFixed(2), 'text-[#D8B77A]'],
-                        ['VaR 95%', `${(sim.var_95 * 100).toFixed(1)}%`, 'text-[#F5F1E8]'],
-                        ['CVaR 95%', `${(sim.cvar_95 * 100).toFixed(1)}%`, 'text-[#FF657C]'],
-                        ['CVaR 99%', `${(sim.cvar_99 * 100).toFixed(1)}%`, 'text-[#FF657C]'],
-                      ].map(([k, v, cls]) => (
-                        <div key={k}>
+                        ['Expected Return', pct(sim.expected_return_annual), 'text-[#42D6A4]', activeAnalytics?.marketValue != null ? fmtMoney(sim.expected_return_annual * activeAnalytics.marketValue, true) : null],
+                        ['Volatility', `${(sim.volatility_annual * 100).toFixed(1)}%`, 'text-[#F5F1E8]', null],
+                        ['Sharpe', sim.sharpe_ratio.toFixed(2), 'text-[#D8B77A]', null],
+                        ['VaR 95%', `${(sim.var_95 * 100).toFixed(1)}%`, 'text-[#F5F1E8]', activeAnalytics?.marketValue != null ? fmtMoney(-sim.var_95 * activeAnalytics.marketValue, true) : null],
+                        ['CVaR 95%', `${(sim.cvar_95 * 100).toFixed(1)}%`, 'text-[#FF657C]', activeAnalytics?.marketValue != null ? fmtMoney(-sim.cvar_95 * activeAnalytics.marketValue, true) : null],
+                        ['CVaR 99%', `${(sim.cvar_99 * 100).toFixed(1)}%`, 'text-[#FF657C]', activeAnalytics?.marketValue != null ? fmtMoney(-sim.cvar_99 * activeAnalytics.marketValue, true) : null],
+                      ].map(([k, v, cls, sub]) => (
+                        <div key={k as string}>
                           <div className="text-[10.5px] text-[#8E919B] uppercase tracking-wider">{k}</div>
                           <div className={`font-display text-3xl mt-1 ${cls}`}>{v}</div>
+                          {sub && <div className="text-[11px] text-[#8E919B] mt-0.5">{sub}</div>}
                         </div>
                       ))}
                     </div>
@@ -1181,14 +1403,46 @@ export default function App() {
                         <FrontierChart opt={opt} />
                       </div>
                       <div>
-                        <div className="flex items-center justify-between mb-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                           <span className="text-xs tracking-[0.18em] text-[#D8B77A] uppercase">Current vs Optimized</span>
-                          <select value={compareOptId} onChange={e => setCompareOptId(e.target.value)} className="rounded-full border border-white/12 bg-[#101014] px-3 py-1 text-xs">
-                            {opt.portfolios.filter(p => p.id !== 'current').map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-                          </select>
+                          <div className="flex items-center gap-2">
+                            <select value={compareOptId} onChange={e => setCompareOptId(e.target.value)} className="rounded-full border border-white/12 bg-[#101014] px-3 py-1 text-xs">
+                              {opt.portfolios.filter(p => p.id !== 'current').map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                            </select>
+                            {comparedProfile && (
+                              <button
+                                type="button"
+                                onClick={() => void handleApplyOptimizedPortfolio()}
+                                className="min-h-[32px] px-3 rounded-full bg-[#D8B77A] text-[#050507] text-[11px] font-semibold"
+                              >
+                                {authStatus.authenticated ? 'Apply as Portfolio' : 'Apply Weights'}
+                              </button>
+                            )}
+                          </div>
                         </div>
                         {currentProfile && comparedProfile && (
-                          <AllocationBarChart symbols={opt.symbols} current={currentProfile.weights} optimized={comparedProfile.weights} />
+                          <>
+                            <AllocationBarChart symbols={opt.symbols} current={currentProfile.weights} optimized={comparedProfile.weights} />
+                            <div className="mt-4 pt-3 border-t border-white/8 space-y-1.5 text-[11px] tabular">
+                              <div className="text-[10px] tracking-[0.18em] uppercase text-[#8E919B] mb-1">Rebalance Actions (vs Current)</div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                {opt.symbols
+                                  .map(s => ({ symbol: s, diff: (comparedProfile.weights[s] ?? 0) - (currentProfile.weights[s] ?? 0) }))
+                                  .filter(x => Math.abs(x.diff) >= 0.015)
+                                  .sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff))
+                                  .slice(0, 6)
+                                  .map(x => (
+                                    <div key={x.symbol} className="flex items-center justify-between rounded-lg border border-white/8 bg-[#101014] px-2.5 py-1.5">
+                                      <span className="font-medium text-[#F5F1E8]">{x.diff > 0 ? 'Add' : 'Trim'} {x.symbol}</span>
+                                      <span className={x.diff > 0 ? 'text-[#42D6A4]' : 'text-[#FF657C]'}>
+                                        {x.diff > 0 ? '+' : ''}{(x.diff * 100).toFixed(1)}%
+                                        {activeAnalytics?.marketValue != null ? ` (${fmtMoney(x.diff * activeAnalytics.marketValue, true)})` : ''}
+                                      </span>
+                                    </div>
+                                  ))}
+                              </div>
+                            </div>
+                          </>
                         )}
                       </div>
                     </div>
@@ -1227,9 +1481,14 @@ export default function App() {
                     <h1 className="font-display text-3xl mt-1">Historical Time Machine</h1>
                   </div>
                   <div className="flex flex-wrap gap-2 text-xs">
-                    <button type="button" onClick={() => setReplayIdx(172)} className="min-h-[36px] px-3 rounded-full border border-[#FF657C]/40 text-[#FF657C]">Banking D172</button>
-                    <button type="button" onClick={() => setReplayIdx(375)} className="min-h-[36px] px-3 rounded-full border border-[#D8B77A]/40 text-[#D8B77A]">Oil &amp; FX D375</button>
-                    <button type="button" onClick={() => setReplayIdx(560)} className="min-h-[36px] px-3 rounded-full border border-white/20 text-[#F5F1E8]">Tech D560</button>
+                    {historicalMarkers ? (
+                      <>
+                        <button type="button" onClick={() => setReplayIdx(historicalMarkers.peakIdx)} className="min-h-[36px] px-3 rounded-full border border-[#42D6A4]/40 text-[#42D6A4]">NIFTY Peak · {data.dates[historicalMarkers.peakIdx]}</button>
+                        <button type="button" onClick={() => setReplayIdx(historicalMarkers.ddIdx)} className="min-h-[36px] px-3 rounded-full border border-[#FF657C]/40 text-[#FF657C]">Max Drawdown ({historicalMarkers.ddPct.toFixed(1)}%) · {data.dates[historicalMarkers.ddIdx]}</button>
+                        <button type="button" onClick={() => setReplayIdx(historicalMarkers.volIdx)} className="min-h-[36px] px-3 rounded-full border border-[#D8B77A]/40 text-[#D8B77A]">Peak Volatility · {data.dates[historicalMarkers.volIdx]}</button>
+                        <button type="button" onClick={() => setReplayIdx(historicalMarkers.latestIdx)} className="min-h-[36px] px-3 rounded-full border border-white/20 text-[#F5F1E8]">Latest · {data.dates[historicalMarkers.latestIdx]}</button>
+                      </>
+                    ) : null}
                   </div>
                 </div>
                 <ReplayChart dates={data.dates} prices={data.prices} symbols={['NIFTY50', 'HDFCBANK', 'TCS', 'GOLD', 'BRENT']} idx={replayIdx} />
