@@ -297,3 +297,91 @@ export interface WorkspaceResponse {
   watchlists: WatchlistItem[]
   preferences: UserPreferences
 }
+
+export interface GlobalCueItem {
+  id: string
+  symbol: string
+  label: string
+  group: string
+  currency: string
+  price: number
+  prev_close: number
+  change_pct: number
+  market_time_iso?: string | null
+}
+
+export interface GlobalCuesResponse {
+  provider: string
+  data_status: string
+  fetched_at?: string | null
+  is_stale: boolean
+  is_synthetic: boolean
+  cues: GlobalCueItem[]
+  warnings: string[]
+}
+
+export interface RegimeAnalysis {
+  regime: 'Calm' | 'Normal' | 'Elevated' | 'High Stress'
+  vol20Annual: number
+  vol252Annual: number
+  volRatio: number
+  corr20: number
+  corr252: number
+  corrShift: number
+  heldCount: number
+  effectiveBets252: number
+  effectiveBets20: number
+  betas: { nifty: number; brent: number; usdinr: number; gold: number }
+  r2: number
+}
+
+export interface PreMarketBrief {
+  overnightShock: FactorShock
+  expectedOpenBiasPct: number
+  openRangeLowPct: number
+  openRangeHighPct: number
+  expectedOpenBiasMoney: number | null
+  openRangeLowMoney: number | null
+  openRangeHighMoney: number | null
+  vixScale: number
+  topDrags: { symbol: string; contribPct: number; impactPct: number }[]
+  topOffsets: { symbol: string; contribPct: number; impactPct: number }[]
+  summary: string
+}
+
+export interface PreTradeSnapshot {
+  annualVol: number
+  var95DailyPct: number
+  var95DailyMoney: number | null
+  maxDrawdown: number
+  worstCrisisPct: number
+  worstCrisisName: string
+  effectiveBets: number
+}
+
+export interface PreTradeResult {
+  symbol: string
+  deltaWeight: number
+  before: PreTradeSnapshot
+  after: PreTradeSnapshot
+  afterWeights: Record<string, number>
+  verdict: 'Diversifier' | 'Risk-Reducing Trim' | 'Neutral Shift' | 'Concentration Risk'
+  explanation: string
+}
+
+export type HedgeAsset = 'GOLD' | 'ITC' | 'USDINR' | 'CASH'
+
+export interface HedgeSolution {
+  hedgeAsset: HedgeAsset
+  targetMaxLossPct: number
+  feasible: boolean
+  requiredShiftPct: number
+  requiredShiftMoney: number | null
+  beforeWorstPct: number
+  afterWorstPct: number
+  worstScenarioName: string
+  beforeVol: number
+  afterVol: number
+  afterWeights: Record<string, number>
+  note: string
+}

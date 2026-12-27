@@ -14,8 +14,93 @@ const MAX_SIMULATIONS = 100
 const MAX_OPTIMIZATIONS = 50
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
 const MARKET_CACHE_KEY = 'real_3y'
+const CUES_CACHE_KEY = 'global_cues'
 const MARKET_STALE_MS = 6 * 60 * 60 * 1000
+const CUES_STALE_MS = 15 * 60 * 1000
 const MARKET_USER_AGENT = 'Mozilla/5.0 (compatible; CHRONOS-Research/1.7; +https://chronos.krishkake69.workers.dev)'
+
+const GLOBAL_CUE_SPECS = [
+  { id: 'NASDAQ', symbol: '^IXIC', label: 'Nasdaq', group: 'US Equities', currency: 'USD' },
+  { id: 'SP500', symbol: '^GSPC', label: 'S&P 500', group: 'US Equities', currency: 'USD' },
+  { id: 'USVIX', symbol: '^VIX', label: 'US VIX', group: 'Volatility', currency: 'PTS' },
+  { id: 'INDIAVIX', symbol: '^INDIAVIX', label: 'India VIX', group: 'Volatility', currency: 'PTS' },
+  { id: 'BRENT', symbol: 'BZ=F', label: 'Brent Crude', group: 'Commodities', currency: 'USD' },
+  { id: 'GOLD', symbol: 'GC=F', label: 'COMEX Gold', group: 'Commodities', currency: 'USD' },
+  { id: 'USDINR', symbol: 'INR=X', label: 'USD / INR', group: 'FX', currency: 'INR' },
+  { id: 'NIFTY50', symbol: '^NSEI', label: 'NIFTY 50', group: 'India Close', currency: 'INR' },
+]
+
+async function fetchAndCacheGlobalCues(db) {
+  const cues = []
+  const warnings = []
+  await Promise.all(
+    GLOBAL_CUE_SPECS.map(async spec => {
+      try {
+        const res = await fetch(
+          `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(spec.symbol)}?range=5d&interval=1d`,
+          { headers: { 'User-Agent': MARKET_USER_AGENT } }
+        )
+        if (!res.ok) { warnings.push(`${spec.id}: HTTP ${res.status}`); return }
+        const data = await res.json()
+        const r = data?.chart?.result?.[0]
+        const rawCloses = r?.indicators?.quote?.[0]?.close || []
+        const closes = rawCloses.filter(x => x != null && Number.isFinite(Number(x)) && Number(x) > 0).map(Number)
+        if (closes.length < 2) { warnings.push(`${spec.id}: fewer than 2 bars`); return }
+        const price = closes[closes.length - 1]
+        const prev = closes[closes.length - 2]
+        const mktTs = r?.meta?.regularMarketTime
+        cues.push({
+          id: spec.id,
+          symbol: spec.symbol,
+          label: spec.label,
+          group: spec.group,
+          currency: spec.currency,
+          price: Number(price.toFixed(2)),
+          prev_close: Number(prev.toFixed(2)),
+          change_pct: Number((((price / prev) - 1) * 100).toFixed(2)),
+          market_time_iso: mktTs ? new Date(mktTs * 1000).toISOString() : null,
+        })
+      } catch (err) {
+        warnings.push(`${spec.id}: ${String(err?.message || err)}`)
+      }
+    })
+  )
+  // Keep deterministic order
+  const order = Object.fromEntries(GLOBAL_CUE_SPECS.map((s, i) => [s.id, i]))
+  cues.sort((a, b) => (order[a.id] ?? 99) - (order[b.id] ?? 99))
+  if (cues.length < 4) throw new Error(`Only ${cues.length}/${GLOBAL_CUE_SPECS.length} global cues fetched`)
+  const fetchedAt = new Date().toISOString()
+  const payload = {
+    schema_version: 1,
+    provider: 'Yahoo Finance Chart v8',
+    data_status: 'Latest Available Close',
+    fetched_at: fetchedAt,
+    is_stale: false,
+    is_synthetic: false,
+    cues,
+    warnings,
+  }
+  if (db) {
+    await db.prepare(
+      'INSERT INTO market_data_cache (cache_key, provider, data_status, latest_observation_date, fetched_at, payload_json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET provider=excluded.provider, data_status=excluded.data_status, latest_observation_date=excluded.latest_observation_date, fetched_at=excluded.fetched_at, payload_json=excluded.payload_json'
+    ).bind(CUES_CACHE_KEY, payload.provider, payload.data_status, fetchedAt.slice(0, 10), fetchedAt, JSON.stringify(payload)).run().catch(() => null)
+  }
+  return payload
+}
+
+async function readGlobalCuesCache(db) {
+  if (!db) return null
+  try {
+    const row = await db.prepare('SELECT * FROM market_data_cache WHERE cache_key = ?').bind(CUES_CACHE_KEY).first()
+    if (!row) return null
+    const payload = JSON.parse(row.payload_json)
+    const ageMs = Date.now() - Date.parse(row.fetched_at || 0)
+    const isStale = !Number.isFinite(ageMs) || ageMs > CUES_STALE_MS
+    return { ...payload, is_stale: isStale, data_status: isStale ? 'Cached Market Data' : (row.data_status || 'Latest Available Close') }
+  } catch {
+    return null
+  }
+}
 
 const INSTRUMENTS = [
   { symbol: 'HDFCBANK', exchange_symbol: 'HDFCBANK.NS', name: 'HDFC Bank', sector: 'Banking', asset_class: 'bank', currency: 'INR', default_weight: 0.14, annual_mu_assumption: 0.135, annual_vol_assumption: 0.22, description: 'Largest private sector lender; sensitive to rates and credit cycles.' },
@@ -546,6 +631,25 @@ export default {
       })
     }
 
+    if (path === '/api/market/cues' && request.method === 'GET') {
+      const cached = await readGlobalCuesCache(env.DB)
+      if (cached && !cached.is_stale) return json(cached)
+      try {
+        const fresh = await fetchAndCacheGlobalCues(env.DB)
+        return json(fresh)
+      } catch (err) {
+        if (cached) {
+          return json({
+            ...cached,
+            is_stale: true,
+            data_status: 'Cached Market Data',
+            warnings: [...(cached.warnings || []), `Live cue refresh failed; preserving cached cues (${String(err?.message || err)}).`],
+          })
+        }
+        return json({ detail: `Global cues unavailable: ${String(err?.message || err)}`, data_status: 'Data Unavailable' }, 503)
+      }
+    }
+
     if (path === '/api/market/data' && request.method === 'GET') {
       const cached = await readMarketCache(env.DB)
       if (cached && !cached.is_stale) return json(summarizeMarketPayload(cached))
@@ -987,7 +1091,12 @@ export default {
 
   async scheduled(_event, env, ctx) {
     if (env.DB) {
-      ctx.waitUntil(fetchAndCacheMarketData(env.DB).catch(() => null))
+      ctx.waitUntil(
+        Promise.allSettled([
+          fetchAndCacheMarketData(env.DB),
+          fetchAndCacheGlobalCues(env.DB),
+        ])
+      )
     }
   },
 }

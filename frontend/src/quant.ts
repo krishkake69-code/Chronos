@@ -6,10 +6,17 @@ import type {
   ContagionFrame,
   DatasetSummary,
   FactorShock,
+  GlobalCuesResponse,
+  HedgeAsset,
+  HedgeSolution,
   HoldingInput,
   NetworkEdge,
   OptimizationResponse,
   PortfolioProfile,
+  PreMarketBrief,
+  PreTradeResult,
+  PreTradeSnapshot,
+  RegimeAnalysis,
   ScenarioAssetImpact,
   ScenarioCatalogItem,
   ScenarioResponse,
@@ -954,5 +961,381 @@ export function rawMarketPayloadToSummary(raw: {
     correlation,
     covariance_annual,
     symbols,
+  }
+}
+
+// =========================================================================
+// Q19 — Pre-Market Risk Intelligence, Regime Radar, Pre-Trade & Hedge Math
+// =========================================================================
+
+function avgPairwiseCorrelation(rows: number[][], heldIdx: number[]): number {
+  if (heldIdx.length < 2 || rows.length < 5) return 0
+  const tCount = rows.length
+  const means = heldIdx.map(j => rows.reduce((s, r) => s + r[j], 0) / tCount)
+  const stds = heldIdx.map((j, k) => Math.sqrt(Math.max(1e-12, rows.reduce((s, r) => s + (r[j] - means[k]) ** 2, 0) / Math.max(1, tCount - 1))))
+  let sum = 0, pairs = 0
+  for (let a = 0; a < heldIdx.length; a++) {
+    for (let b = a + 1; b < heldIdx.length; b++) {
+      let c = 0
+      const ja = heldIdx[a], jb = heldIdx[b]
+      for (let t = 0; t < tCount; t++) c += (rows[t][ja] - means[a]) * (rows[t][jb] - means[b])
+      const corr = c / (Math.max(1, tCount - 1) * stds[a] * stds[b])
+      if (Number.isFinite(corr)) { sum += Math.max(-1, Math.min(1, corr)); pairs++ }
+    }
+  }
+  return pairs > 0 ? sum / pairs : 0
+}
+
+function effectiveIndependentBets(rows: number[][], w: number[]): number {
+  const n = w.length
+  const tCount = rows.length
+  if (tCount < 5) return 1
+  const means = Array.from({ length: n }, (_, j) => rows.reduce((s, r) => s + r[j], 0) / tCount)
+  const cov: number[][] = Array.from({ length: n }, () => Array(n).fill(0))
+  for (let i = 0; i < n; i++) {
+    if (w[i] <= 1e-6) continue
+    for (let j = i; j < n; j++) {
+      if (w[j] <= 1e-6) continue
+      let c = 0
+      for (let t = 0; t < tCount; t++) c += (rows[t][i] - means[i]) * (rows[t][j] - means[j])
+      cov[i][j] = cov[j][i] = c / Math.max(1, tCount - 1)
+    }
+  }
+  const marg = Array.from({ length: n }, (_, i) => cov[i].reduce((s, c, j) => s + c * w[j], 0))
+  const portVar = Math.max(1e-12, w.reduce((s, wi, i) => s + wi * marg[i], 0))
+  const rcAbs = w.map((wi, i) => Math.abs((wi * marg[i]) / portVar))
+  const rcSum = rcAbs.reduce((a, b) => a + b, 0) || 1
+  const hhi = rcAbs.reduce((s, v) => s + (v / rcSum) ** 2, 0)
+  return hhi > 0 ? 1 / hhi : 1
+}
+
+function solveLinearSystem(A: number[][], b: number[]): number[] {
+  const n = b.length
+  const M = A.map((row, i) => [...row, b[i]])
+  for (let col = 0; col < n; col++) {
+    let pivot = col
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(M[r][col]) > Math.abs(M[pivot][col])) pivot = r
+    }
+    if (pivot !== col) { const tmp = M[col]; M[col] = M[pivot]; M[pivot] = tmp }
+    const diag = M[col][col]
+    if (Math.abs(diag) < 1e-10) return new Array(n).fill(0)
+    for (let j = col; j <= n; j++) M[col][j] /= diag
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue
+      const f = M[r][col]
+      for (let j = col; j <= n; j++) M[r][j] -= f * M[col][j]
+    }
+  }
+  return M.map(row => row[n])
+}
+
+export function computeRegimeAndBetas(
+  data: DatasetSummary,
+  weights: Record<string, number>
+): RegimeAnalysis {
+  const { symbols, returns } = extractReturns(data)
+  const w = normalizeVec(symbols, weights)
+  const heldIdx = symbols.map((_, i) => i).filter(i => w[i] > 0.005)
+  const tAll = returns.length
+  const r252 = returns.slice(Math.max(0, tAll - 252))
+  const r20 = returns.slice(Math.max(0, tAll - 20))
+
+  const pVol = (rows: number[][]) => {
+    const p = rows.map(row => row.reduce((s, v, j) => s + v * w[j], 0))
+    const m = p.reduce((a, b) => a + b, 0) / Math.max(1, p.length)
+    const v = p.reduce((a, r) => a + (r - m) ** 2, 0) / Math.max(1, p.length - 1)
+    return Math.sqrt(v * 252)
+  }
+
+  const vol252 = Math.max(0.01, pVol(r252))
+  const vol20 = pVol(r20)
+  const volRatio = vol20 / vol252
+  const regime: RegimeAnalysis['regime'] =
+    volRatio >= 1.65 ? 'High Stress' : volRatio >= 1.25 ? 'Elevated' : volRatio <= 0.85 ? 'Calm' : 'Normal'
+
+  const corr252 = avgPairwiseCorrelation(r252, heldIdx)
+  const corr20 = avgPairwiseCorrelation(r20, heldIdx)
+  const eff252 = effectiveIndependentBets(r252, w)
+  const eff20 = effectiveIndependentBets(r20, w)
+
+  // Empirical OLS: r_port = a + b1*NIFTY50 + b2*BRENT + b3*USDINR + b4*GOLD
+  const fSyms = ['NIFTY50', 'BRENT', 'USDINR', 'GOLD']
+  const fIdx = fSyms.map(s => symbols.indexOf(s))
+  const validRows = r252.length
+  const pRets = r252.map(row => row.reduce((s, v, j) => s + v * w[j], 0))
+  const k = 5 // intercept + 4 factors
+  const XtX: number[][] = Array.from({ length: k }, () => Array(k).fill(0))
+  const Xty: number[] = Array(k).fill(0)
+  for (let t = 0; t < validRows; t++) {
+    const x = [1, ...fIdx.map(idx => (idx >= 0 ? r252[t][idx] : 0))]
+    const y = pRets[t]
+    for (let i = 0; i < k; i++) {
+      Xty[i] += x[i] * y
+      for (let j = 0; j < k; j++) XtX[i][j] += x[i] * x[j]
+    }
+  }
+  // Tiny ridge for guaranteed numerical stability
+  for (let i = 1; i < k; i++) XtX[i][i] += 1e-6
+  const coef = solveLinearSystem(XtX, Xty)
+
+  const yMean = pRets.reduce((a, b) => a + b, 0) / Math.max(1, validRows)
+  let ssTot = 0, ssRes = 0
+  for (let t = 0; t < validRows; t++) {
+    const x = [1, ...fIdx.map(idx => (idx >= 0 ? r252[t][idx] : 0))]
+    const yHat = x.reduce((s, xi, i) => s + xi * coef[i], 0)
+    ssRes += (pRets[t] - yHat) ** 2
+    ssTot += (pRets[t] - yMean) ** 2
+  }
+  const r2 = ssTot > 1e-12 ? Math.max(0, Math.min(1, 1 - ssRes / ssTot)) : 0
+
+  return {
+    regime,
+    vol20Annual: Number(vol20.toFixed(4)),
+    vol252Annual: Number(vol252.toFixed(4)),
+    volRatio: Number(volRatio.toFixed(2)),
+    corr20: Number(corr20.toFixed(3)),
+    corr252: Number(corr252.toFixed(3)),
+    corrShift: Number((corr20 - corr252).toFixed(3)),
+    heldCount: heldIdx.length,
+    effectiveBets252: Number(eff252.toFixed(2)),
+    effectiveBets20: Number(eff20.toFixed(2)),
+    betas: {
+      nifty: Number(coef[1].toFixed(2)),
+      brent: Number(coef[2].toFixed(2)),
+      usdinr: Number(coef[3].toFixed(2)),
+      gold: Number(coef[4].toFixed(2)),
+    },
+    r2: Number(r2.toFixed(3)),
+  }
+}
+
+export function computePreMarketBrief(
+  data: DatasetSummary,
+  cues: GlobalCuesResponse | null,
+  weights: Record<string, number>,
+  marketValue: number | null
+): PreMarketBrief {
+  const byId = Object.fromEntries((cues?.cues ?? []).map(c => [c.id, c]))
+  const clip = (x: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, x))
+
+  const brentChg = byId.BRENT?.change_pct ?? 0
+  const fxChg = byId.USDINR?.change_pct ?? 0
+  const nasdaqChg = byId.NASDAQ?.change_pct ?? 0
+  const spChg = byId.SP500?.change_pct ?? 0
+  const usVix = byId.USVIX?.price ?? 15
+  const inVix = byId.INDIAVIX?.price ?? 15
+  const avgVix = (usVix + inVix) / 2
+
+  // Map real overnight cues symmetrically into a factor shock vector
+  const overnightShock: FactorShock = {
+    oil_pct: Number(clip(brentChg * 2.5, -40, 60).toFixed(1)),
+    inrusd_pct: Number(clip(fxChg * 3.0, -10, 15).toFixed(1)),
+    rate_bps: 0,
+    banking_stress: spChg < -1.0 ? Number(clip((-spChg - 0.5) / 10, 0, 0.4).toFixed(2)) : 0,
+    tech_crash: nasdaqChg < -0.5 ? Number(clip(-nasdaqChg / 12, 0, 0.45).toFixed(2)) : 0,
+    global_recession: spChg < -1.5 ? Number(clip((-spChg - 1.0) / 10, 0, 0.35).toFixed(2)) : 0,
+  }
+
+  // Run contagion engine; scale to 1-session open bias (0.35 factor)
+  const sc = computeScenarioLocally(data, overnightShock, weights, 'pre_market', 'Overnight Global Cues')
+  const techTailwind = nasdaqChg > 0.5 ? nasdaqChg * 0.25 : 0
+  const equityTailwind = spChg > 0.5 ? spChg * 0.22 : 0
+  const rawOpenBias = sc.portfolio_total_pct * 0.35 + equityTailwind + techTailwind * 0.35
+  const expectedOpenBiasPct = Number(clip(rawOpenBias, -6.5, 6.5).toFixed(2))
+
+  const analytics = computePortfolioAnalytics(data, weights)
+  const dailyVolPct = (analytics.annualVol / Math.sqrt(252)) * 100
+  const vixScale = Number(clip(Math.sqrt(Math.max(0.5, avgVix / 15)), 0.75, 2.2).toFixed(2))
+  const halfRange = 1.645 * dailyVolPct * vixScale
+  const openRangeLowPct = Number((expectedOpenBiasPct - halfRange).toFixed(2))
+  const openRangeHighPct = Number((expectedOpenBiasPct + halfRange).toFixed(2))
+
+  const scaledImpacts = sc.asset_impacts
+    .map(a => {
+      const isIt = a.sector === 'IT'
+      const adj = a.total_pct * 0.35 + (isIt ? techTailwind : equityTailwind * 0.4)
+      const w = weights[a.symbol] ?? 0
+      return {
+        symbol: a.symbol,
+        impactPct: Number(adj.toFixed(2)),
+        contribPct: Number((w * adj).toFixed(2)),
+      }
+    })
+    .filter(x => (weights[x.symbol] ?? 0) > 0.005)
+
+  const topDrags = [...scaledImpacts].sort((a, b) => a.contribPct - b.contribPct).slice(0, 3)
+  const topOffsets = [...scaledImpacts].sort((a, b) => b.contribPct - a.contribPct).slice(0, 3)
+
+  const summary = cues?.cues?.length
+    ? `Overnight cues (Brent ${brentChg >= 0 ? '+' : ''}${brentChg.toFixed(2)}%, Nasdaq ${nasdaqChg >= 0 ? '+' : ''}${nasdaqChg.toFixed(2)}%, USD/INR ${fxChg >= 0 ? '+' : ''}${fxChg.toFixed(2)}%, VIX ${avgVix.toFixed(1)}) imply a model-estimated opening bias of ${expectedOpenBiasPct >= 0 ? '+' : ''}${expectedOpenBiasPct.toFixed(2)}% (95% 1-day range: ${openRangeLowPct.toFixed(2)}% to ${openRangeHighPct >= 0 ? '+' : ''}${openRangeHighPct.toFixed(2)}%).`
+    : 'Global overnight cues are currently unavailable. Showing historical 1-day volatility range only.'
+
+  return {
+    overnightShock,
+    expectedOpenBiasPct,
+    openRangeLowPct,
+    openRangeHighPct,
+    expectedOpenBiasMoney: marketValue != null ? (expectedOpenBiasPct / 100) * marketValue : null,
+    openRangeLowMoney: marketValue != null ? (openRangeLowPct / 100) * marketValue : null,
+    openRangeHighMoney: marketValue != null ? (openRangeHighPct / 100) * marketValue : null,
+    vixScale,
+    topDrags,
+    topOffsets,
+    summary,
+  }
+}
+
+function worstScenarioForWeights(data: DatasetSummary, w: Record<string, number>): { name: string; pct: number } {
+  let worst = { name: 'None', pct: 0 }
+  for (const cat of SCENARIO_CATALOG) {
+    const sc = computeScenarioLocally(data, cat.shocks, w, cat.id, cat.name, cat.description)
+    if (sc.portfolio_total_pct < worst.pct) {
+      worst = { name: cat.name, pct: sc.portfolio_total_pct }
+    }
+  }
+  return worst
+}
+
+function snapshotPortfolio(
+  data: DatasetSummary,
+  weights: Record<string, number>,
+  marketValue: number | null
+): PreTradeSnapshot {
+  const analytics = computePortfolioAnalytics(data, weights)
+  const { symbols, returns } = extractReturns(data)
+  const w = normalizeVec(symbols, weights)
+  const worst = worstScenarioForWeights(data, weights)
+  const effBets = effectiveIndependentBets(returns.slice(Math.max(0, returns.length - 252)), w)
+  return {
+    annualVol: analytics.annualVol,
+    var95DailyPct: analytics.histVar95Daily * 100,
+    var95DailyMoney: marketValue != null ? -analytics.histVar95Daily * marketValue : null,
+    maxDrawdown: analytics.maxDrawdown,
+    worstCrisisPct: worst.pct,
+    worstCrisisName: worst.name,
+    effectiveBets: Number(effBets.toFixed(2)),
+  }
+}
+
+export function simulatePreTradeImpact(
+  data: DatasetSummary,
+  currentWeights: Record<string, number>,
+  symbol: string,
+  deltaWeight: number,
+  marketValue: number | null
+): PreTradeResult {
+  const symbols = data.symbols
+  const base = normalizeVec(symbols, currentWeights)
+  const baseMap = Object.fromEntries(symbols.map((s, i) => [s, base[i]]))
+  const curTarget = baseMap[symbol] ?? 0
+  const newTarget = Math.max(0, Math.min(0.95, curTarget + deltaWeight))
+  const restSum = symbols.reduce((s, sym) => (sym === symbol ? s : s + baseMap[sym]), 0)
+  const nextMap: Record<string, number> = {}
+  for (const sym of symbols) {
+    if (sym === symbol) nextMap[sym] = newTarget
+    else if (restSum > 1e-6) nextMap[sym] = baseMap[sym] * ((1 - newTarget) / restSum)
+    else nextMap[sym] = (1 - newTarget) / Math.max(1, symbols.length - 1)
+  }
+
+  const before = snapshotPortfolio(data, baseMap, marketValue)
+  const after = snapshotPortfolio(data, nextMap, marketValue)
+  const volDiff = after.annualVol - before.annualVol
+  const crisisDiff = after.worstCrisisPct - before.worstCrisisPct // positive = loss got smaller
+
+  let verdict: PreTradeResult['verdict'] = 'Neutral Shift'
+  let explanation = 'Minimal change to portfolio tail risk and diversification.'
+  if (deltaWeight < 0 && volDiff < -0.002 && crisisDiff >= 0) {
+    verdict = 'Risk-Reducing Trim'
+    explanation = `Trimming ${symbol} lowers annualized volatility by ${(Math.abs(volDiff) * 100).toFixed(2)} pp and eases worst-case crisis loss.`
+  } else if (deltaWeight > 0 && volDiff < -0.001 && after.effectiveBets >= before.effectiveBets) {
+    verdict = 'Diversifier'
+    explanation = `Adding ${symbol} reduces total portfolio volatility and maintains or improves effective diversification.`
+  } else if (volDiff > 0.004 || crisisDiff < -0.6) {
+    verdict = 'Concentration Risk'
+    explanation = `This trade lifts volatility by ${(volDiff * 100).toFixed(2)} pp and deepens worst-case scenario loss by ${Math.abs(crisisDiff).toFixed(2)} pp.`
+  }
+
+  return {
+    symbol,
+    deltaWeight,
+    before,
+    after,
+    afterWeights: nextMap,
+    verdict,
+    explanation,
+  }
+}
+
+export function solveCrisisHedge(
+  data: DatasetSummary,
+  currentWeights: Record<string, number>,
+  targetMaxLossPct: number,
+  hedgeAsset: HedgeAsset,
+  marketValue: number | null
+): HedgeSolution {
+  const symbols = data.symbols
+  const base = normalizeVec(symbols, currentWeights)
+  const baseMap = Object.fromEntries(symbols.map((s, i) => [s, base[i]]))
+  const beforeAnalytics = computePortfolioAnalytics(data, baseMap)
+  const beforeWorst = worstScenarioForWeights(data, baseMap)
+
+  const evalBlend = (alpha: number) => {
+    if (hedgeAsset === 'CASH') {
+      // Cash reserve earns 0% shock and 0% vol in crisis stress test
+      const scale = 1 - alpha
+      return {
+        weights: baseMap,
+        worstPct: beforeWorst.pct * scale,
+        worstName: beforeWorst.name,
+        vol: beforeAnalytics.annualVol * scale,
+      }
+    }
+    const blended: Record<string, number> = {}
+    for (const s of symbols) {
+      blended[s] = baseMap[s] * (1 - alpha) + (s === hedgeAsset ? alpha : 0)
+    }
+    const wSc = worstScenarioForWeights(data, blended)
+    const bAn = computePortfolioAnalytics(data, blended)
+    return { weights: blended, worstPct: wSc.pct, worstName: wSc.name, vol: bAn.annualVol }
+  }
+
+  let bestAlpha = 0
+  let best = evalBlend(0)
+  let feasible = best.worstPct >= targetMaxLossPct
+
+  if (!feasible) {
+    for (let step = 1; step <= 100; step++) {
+      const alpha = step * 0.005 // up to 50% shift
+      const cand = evalBlend(alpha)
+      bestAlpha = alpha
+      best = cand
+      if (cand.worstPct >= targetMaxLossPct) {
+        feasible = true
+        break
+      }
+    }
+  }
+
+  const reqPct = Number((bestAlpha * 100).toFixed(1))
+  const note = feasible
+    ? reqPct === 0
+      ? `Your portfolio already stays within ${targetMaxLossPct.toFixed(0)}% across all 7 macro scenarios.`
+      : `Shifting ${reqPct}% into ${hedgeAsset === 'CASH' ? 'a Cash Reserve' : hedgeAsset} caps the worst simulated crisis loss at ${best.worstPct.toFixed(1)}%.`
+    : `Target ${targetMaxLossPct.toFixed(0)}% cannot be reached with up to 50% in ${hedgeAsset}. Best achievable at 50%: ${best.worstPct.toFixed(1)}%.`
+
+  return {
+    hedgeAsset,
+    targetMaxLossPct,
+    feasible,
+    requiredShiftPct: reqPct,
+    requiredShiftMoney: marketValue != null ? (bestAlpha * marketValue) : null,
+    beforeWorstPct: Number(beforeWorst.pct.toFixed(2)),
+    afterWorstPct: Number(best.worstPct.toFixed(2)),
+    worstScenarioName: best.worstName,
+    beforeVol: Number(beforeAnalytics.annualVol.toFixed(4)),
+    afterVol: Number(best.vol.toFixed(4)),
+    afterWeights: best.weights,
+    note,
   }
 }

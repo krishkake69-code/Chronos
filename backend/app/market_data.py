@@ -11,8 +11,22 @@ import numpy as np
 
 CACHE_PATH = Path(__file__).resolve().parent.parent / "data" / "market_cache.json"
 FRONTEND_REAL_PATH = Path(__file__).resolve().parent.parent.parent / "frontend" / "public" / "data" / "market_data_real.json"
+CUES_CACHE_PATH = Path(__file__).resolve().parent.parent / "data" / "global_cues_cache.json"
+FRONTEND_CUES_PATH = Path(__file__).resolve().parent.parent.parent / "frontend" / "public" / "data" / "global_cues_real.json"
 STALE_AFTER_HOURS = 24.0
+CUES_STALE_AFTER_MINUTES = 15.0
 MAX_FORWARD_FILL_DAYS = 5
+
+GLOBAL_CUE_SPECS: List[Dict[str, str]] = [
+    {"id": "NASDAQ", "symbol": "^IXIC", "label": "Nasdaq", "group": "US Equities", "currency": "USD"},
+    {"id": "SP500", "symbol": "^GSPC", "label": "S&P 500", "group": "US Equities", "currency": "USD"},
+    {"id": "USVIX", "symbol": "^VIX", "label": "US VIX", "group": "Volatility", "currency": "PTS"},
+    {"id": "INDIAVIX", "symbol": "^INDIAVIX", "label": "India VIX", "group": "Volatility", "currency": "PTS"},
+    {"id": "BRENT", "symbol": "BZ=F", "label": "Brent Crude", "group": "Commodities", "currency": "USD"},
+    {"id": "GOLD", "symbol": "GC=F", "label": "COMEX Gold", "group": "Commodities", "currency": "USD"},
+    {"id": "USDINR", "symbol": "INR=X", "label": "USD / INR", "group": "FX", "currency": "INR"},
+    {"id": "NIFTY50", "symbol": "^NSEI", "label": "NIFTY 50", "group": "India Close", "currency": "INR"},
+]
 
 
 class MarketDataUnavailableError(RuntimeError):
@@ -371,3 +385,115 @@ def load_or_refresh_market_data(
     raise MarketDataUnavailableError(
         "No cached real market data found and network refresh is disabled."
     )
+
+
+def fetch_global_cues(timeout: float = 12.0) -> Dict[str, Any]:
+    """Fetch real latest overnight/global cue closes from Yahoo Finance Chart v8."""
+    cues: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    with httpx.Client(timeout=timeout, headers={"User-Agent": PROVIDER_USER_AGENT}, follow_redirects=True) as client:
+        for spec in GLOBAL_CUE_SPECS:
+            try:
+                resp = client.get(
+                    f"https://query1.finance.yahoo.com/v8/finance/chart/{spec['symbol']}",
+                    params={"range": "5d", "interval": "1d"},
+                )
+                if resp.status_code != 200:
+                    warnings.append(f"{spec['id']} ({spec['symbol']}): HTTP {resp.status_code}")
+                    continue
+                payload = resp.json()
+                result_list = (payload.get("chart") or {}).get("result") or []
+                if not result_list:
+                    warnings.append(f"{spec['id']}: empty response")
+                    continue
+                res = result_list[0]
+                meta = res.get("meta") or {}
+                raw_closes = ((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+                closes = [float(x) for x in raw_closes if x is not None and math.isfinite(float(x)) and float(x) > 0]
+                if len(closes) < 2:
+                    warnings.append(f"{spec['id']}: fewer than 2 daily bars")
+                    continue
+                price = closes[-1]
+                prev_close = closes[-2]
+                change_pct = ((price / prev_close) - 1.0) * 100.0
+                mkt_ts = meta.get("regularMarketTime")
+                mkt_iso = datetime.fromtimestamp(int(mkt_ts), tz=timezone.utc).isoformat() if mkt_ts else None
+                cues.append({
+                    "id": spec["id"],
+                    "symbol": spec["symbol"],
+                    "label": spec["label"],
+                    "group": spec["group"],
+                    "currency": spec["currency"],
+                    "price": round(price, 2),
+                    "prev_close": round(prev_close, 2),
+                    "change_pct": round(change_pct, 2),
+                    "market_time_iso": mkt_iso,
+                })
+            except Exception as exc:
+                warnings.append(f"{spec['id']} ({spec['symbol']}): {exc}")
+
+    if len(cues) < 4:
+        raise MarketDataUnavailableError(
+            f"Only {len(cues)}/{len(GLOBAL_CUE_SPECS)} global cues fetched successfully."
+        )
+
+    fetched_at = datetime.now(timezone.utc).isoformat()
+    return {
+        "schema_version": 1,
+        "provider": "Yahoo Finance Chart v8",
+        "data_status": "Latest Available Close",
+        "fetched_at": fetched_at,
+        "is_stale": False,
+        "is_synthetic": False,
+        "cues": cues,
+        "warnings": warnings,
+    }
+
+
+def read_cues_cache(path: Path = CUES_CACHE_PATH) -> Optional[Dict[str, Any]]:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("cues"), list) or not data["cues"]:
+            return None
+        if data.get("is_synthetic"):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _is_cues_stale(fetched_at_iso: str, max_minutes: float = CUES_STALE_AFTER_MINUTES) -> bool:
+    try:
+        dt = datetime.fromisoformat(fetched_at_iso.replace("Z", "+00:00"))
+        age_min = (datetime.now(timezone.utc) - dt).total_seconds() / 60.0
+        return age_min > max_minutes
+    except Exception:
+        return True
+
+
+def load_or_refresh_global_cues(
+    force_refresh: bool = False,
+    allow_network: bool = True,
+) -> Dict[str, Any]:
+    cached = read_cues_cache()
+    if cached and not force_refresh and not _is_cues_stale(cached.get("fetched_at", "")):
+        return {**cached, "is_stale": False}
+
+    if allow_network:
+        try:
+            fresh = fetch_global_cues()
+            write_cache_file(fresh, CUES_CACHE_PATH)
+            return fresh
+        except Exception as exc:
+            if cached:
+                warns = list(cached.get("warnings") or [])
+                warns.append(f"Live cue refresh failed; preserving cached cues ({exc}).")
+                return {**cached, "is_stale": True, "data_status": "Cached Market Data", "warnings": warns}
+            raise MarketDataUnavailableError(str(exc)) from exc
+
+    if cached:
+        return {**cached, "is_stale": True, "data_status": "Cached Market Data"}
+
+    raise MarketDataUnavailableError("No cached global cues found and network refresh is disabled.")

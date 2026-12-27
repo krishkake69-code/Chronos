@@ -39,7 +39,7 @@ from .data import (
     get_market_status,
     reset_market_data_cache,
 )
-from .market_data import MarketDataUnavailableError
+from .market_data import MarketDataUnavailableError, load_or_refresh_global_cues
 from .db import (
     add_watchlist_item,
     check_rate_limit,
@@ -93,6 +93,7 @@ from .schemas import (
     DatasetSummary,
     DeleteAccountRequest,
     ForgotPasswordRequest,
+    GlobalCuesResponse,
     HoldingInput,
     LinkGoogleRequest,
     LoginRequest,
@@ -253,6 +254,15 @@ def health():
 @app.get("/api/market/status", response_model=MarketStatusResponse)
 def market_status():
     return get_market_status()
+
+
+@app.get("/api/market/cues", response_model=GlobalCuesResponse)
+def market_cues():
+    allow_network = os.environ.get("CHRONOS_ALLOW_NETWORK_FETCH", "1").strip() != "0"
+    try:
+        return load_or_refresh_global_cues(force_refresh=False, allow_network=allow_network)
+    except MarketDataUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=f"Global cues unavailable: {exc}") from exc
 
 
 @app.post("/api/market/refresh", response_model=MarketStatusResponse)

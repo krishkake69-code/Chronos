@@ -58,6 +58,28 @@ class MarketStatusResponse(BaseModel):
     optional_providers: Dict[str, bool] = Field(default_factory=dict)
 
 
+class GlobalCueItem(BaseModel):
+    id: str
+    symbol: str
+    label: str
+    group: str
+    currency: str
+    price: float
+    prev_close: float
+    change_pct: float
+    market_time_iso: Optional[str] = None
+
+
+class GlobalCuesResponse(BaseModel):
+    provider: str
+    data_status: str
+    fetched_at: Optional[str] = None
+    is_stale: bool = False
+    is_synthetic: bool = False
+    cues: List[GlobalCueItem]
+    warnings: List[str] = Field(default_factory=list)
+
+
 class HoldingInput(BaseModel):
     symbol: str
     mode: Literal["weight", "quantity"] = "weight"

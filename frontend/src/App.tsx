@@ -20,13 +20,15 @@ import {
   Settings,
   Shield,
   ShieldAlert,
+  Sunrise,
   TrendingUp,
   User,
   X,
 } from 'lucide-react'
 import { api, setCsrfToken } from './api'
-import { SCENARIO_CATALOG, computePortfolioAnalytics, computeScenarioLocally } from './quant'
+import { SCENARIO_CATALOG, computePortfolioAnalytics, computeRegimeAndBetas, computeScenarioLocally } from './quant'
 import { AuthModal, LegalModal, type AuthMode } from './components/AuthModal'
+import { PreMarketDeskModal, type PreMarketTab } from './components/PreMarketDeskModal'
 import {
   AllocationBarChart,
   BacktestChart,
@@ -46,6 +48,7 @@ import type {
   BacktestResponse,
   DatasetSummary,
   FactorShock,
+  GlobalCuesResponse,
   HoldingInput,
   OptimizationResponse,
   SavedPortfolio,
@@ -156,6 +159,9 @@ export default function App() {
   const [universeMode, setUniverseMode] = useState<'market' | 'my'>('market')
   const [dataStatusOpen, setDataStatusOpen] = useState(false)
   const [refreshingData, setRefreshingData] = useState(false)
+  const [globalCues, setGlobalCues] = useState<GlobalCuesResponse | null>(null)
+  const [preMarketOpen, setPreMarketOpen] = useState(false)
+  const [preMarketTab, setPreMarketTab] = useState<PreMarketTab>('brief')
   const walkthroughRef = useRef(false)
 
   const showNotice = (text: string) => {
@@ -231,6 +237,9 @@ export default function App() {
       const sc = await api.runScenario({ scenario_id: 'combined_macro', weights: p.weights })
       setScenario(sc)
       setContagionStep(sc.contagion_timeline.length - 1)
+
+      // Fetch real overnight global cues non-blockingly
+      void api.globalCues().then(cues => { if (cues) setGlobalCues(cues) }).catch(() => undefined)
 
       if (auth.authenticated) {
         await loadWorkspace().catch(() => undefined)
@@ -368,6 +377,37 @@ export default function App() {
   }, [data, activePortfolioWeights, hasUsablePortfolio])
 
   const biggestVulnerability = rankedScenarios[0] ?? null
+
+  const regimeAnalysis = useMemo(() => {
+    if (!data || !hasUsablePortfolio) return null
+    return computeRegimeAndBetas(data, activePortfolioWeights)
+  }, [data, activePortfolioWeights, hasUsablePortfolio])
+
+  const handleLoadOvernightShock = (shocks: FactorShock) => {
+    setCustomShock(shocks)
+    void runScenario('custom', shocks)
+    setView('universe')
+    showNotice('Overnight global cues loaded into 3D Universe.')
+  }
+
+  const handleApplyDeskWeights = async (nextWeights: Record<string, number>, label: string) => {
+    if (authStatus.authenticated) {
+      await handleCreatePortfolio({
+        name: label.slice(0, 80),
+        base_currency: activePortfolio?.base_currency ?? 'INR',
+        weights: nextWeights,
+        source: 'user',
+      })
+    } else {
+      setWeights(nextWeights)
+      setSim(null)
+      setOpt(null)
+      const sc = await api.runScenario({ scenario_id: scenario?.scenario_id ?? 'combined_macro', weights: nextWeights })
+      setScenario(sc)
+      setContagionStep(sc.contagion_timeline.length - 1)
+      showNotice(`Applied ${label}.`)
+    }
+  }
 
   // Zero-click: detect sector concentration (> 40%)
   const concentrationAlert = useMemo(() => {
@@ -811,6 +851,15 @@ export default function App() {
           </button>
 
           <div className="flex items-center gap-2 text-xs shrink-0">
+            <button
+              type="button"
+              onClick={() => { setPreMarketTab('brief'); setPreMarketOpen(true) }}
+              aria-label="Open Pre-Market Risk Brief"
+              className="min-h-[36px] px-2.5 sm:px-3 rounded-full border border-[#D8B77A]/35 bg-[#D8B77A]/10 text-[#D8B77A] text-[11px] font-medium inline-flex items-center gap-1.5 hover:bg-[#D8B77A]/18 transition"
+            >
+              <Sunrise className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Pre-Market</span>
+            </button>
             <div className="relative hidden md:block">
               <button
                 type="button"
@@ -1022,7 +1071,7 @@ export default function App() {
                 <h1 className="font-display text-4xl leading-[1.08] text-[#F5F1E8]">
                   See risk before it spreads.
                 </h1>
-                {(biggestVulnerability || concentrationAlert) && (
+                {(biggestVulnerability || concentrationAlert || (regimeAnalysis && (regimeAnalysis.regime === 'Elevated' || regimeAnalysis.regime === 'High Stress' || regimeAnalysis.corrShift > 0.12))) && (
                   <div className="mt-3 flex flex-wrap gap-1.5 text-[10.5px]">
                     {biggestVulnerability && (
                       <button
@@ -1038,6 +1087,15 @@ export default function App() {
                       <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-[#FBBF24]/35 bg-[#FBBF24]/10 text-[#FBBF24]">
                         {concentrationAlert.pct.toFixed(0)}% in {concentrationAlert.sector}
                       </span>
+                    )}
+                    {regimeAnalysis && (regimeAnalysis.regime === 'Elevated' || regimeAnalysis.regime === 'High Stress' || regimeAnalysis.corrShift > 0.12) && (
+                      <button
+                        type="button"
+                        onClick={() => { setPreMarketTab('regime'); setPreMarketOpen(true) }}
+                        className="pointer-events-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-[#FBBF24]/40 bg-[#FBBF24]/10 text-[#FBBF24]"
+                      >
+                        {regimeAnalysis.regime} Vol ({regimeAnalysis.volRatio.toFixed(1)}×)
+                      </button>
                     )}
                   </div>
                 )}
@@ -1874,6 +1932,22 @@ export default function App() {
         onOpenLegal={tab => setLegalTab(tab)}
       />
       <LegalModal tab={legalTab} onClose={() => setLegalTab(null)} onChangeTab={tab => setLegalTab(tab)} />
+
+      {/* Pre-Market Risk Intelligence & Pre-Trade Decision Desk */}
+      <PreMarketDeskModal
+        open={preMarketOpen}
+        initialTab={preMarketTab}
+        data={data}
+        cues={globalCues}
+        weights={activePortfolioWeights}
+        marketValue={activeAnalytics?.marketValue ?? null}
+        baseCurrency={activeAnalytics?.baseCurrency ?? 'INR'}
+        portfolioLabel={activePortfolio?.name ?? (authStatus.authenticated ? 'Personal Workspace' : 'Sample Workspace')}
+        hasUsablePortfolio={hasUsablePortfolio}
+        onClose={() => setPreMarketOpen(false)}
+        onLoadShockToUniverse={handleLoadOvernightShock}
+        onApplyWeights={handleApplyDeskWeights}
+      />
 
       {/* Personal Workspace Modal */}
       {authStatus.authenticated && authStatus.user && workspaceModalTab && (

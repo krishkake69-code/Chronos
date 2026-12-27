@@ -101,3 +101,23 @@ def test_api_endpoints():
     assert client.get("/api/data/summary").status_code == 200
     assert client.get("/api/scenarios/catalog").status_code == 200
     assert client.post("/api/scenarios/run", json={"scenario_id": "oil_shock"}).status_code == 200
+
+
+def test_global_cues_real_and_honest_503(monkeypatch):
+    from app import market_data as mkt_mod
+    client = TestClient(app)
+    monkeypatch.setenv("CHRONOS_ALLOW_NETWORK_FETCH", "0")
+    res = client.get("/api/market/cues")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["is_synthetic"] is False
+    assert len(body["cues"]) >= 4
+    ids = {c["id"] for c in body["cues"]}
+    assert {"NASDAQ", "BRENT", "USDINR", "GOLD"}.issubset(ids)
+    for c in body["cues"]:
+        assert c["price"] > 0 and c["prev_close"] > 0
+
+    # When cache missing & network disabled -> honest 503 (never fabricated cues)
+    monkeypatch.setattr(mkt_mod, "read_cues_cache", lambda path=None: None)
+    unavail = client.get("/api/market/cues")
+    assert unavail.status_code == 503

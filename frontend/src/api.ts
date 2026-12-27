@@ -14,6 +14,7 @@ import type {
   BacktestResponse,
   DatasetSummary,
   FactorShock,
+  GlobalCuesResponse,
   HoldingInput,
   MarketStatusResponse,
   OptimizationHistoryItem,
@@ -159,6 +160,22 @@ function parseLocally(prompt: string): AnalystParseResponse {
 export const api = {
   // --- Real Market Data & Status ---
   dataSummary: () => loadRealMarketData(),
+  globalCues: async (): Promise<GlobalCuesResponse | null> => {
+    try {
+      const r1 = await fetch(`${API_BASE}/api/market/cues`)
+      if (r1.ok && (r1.headers.get('content-type') ?? '').includes('application/json')) {
+        return (await r1.json()) as GlobalCuesResponse
+      }
+    } catch { /* fall through */ }
+    try {
+      const r2 = await fetch('/data/global_cues_real.json')
+      if (r2.ok) {
+        const raw = (await r2.json()) as GlobalCuesResponse
+        return { ...raw, is_stale: true, data_status: 'Cached Market Data' }
+      }
+    } catch { /* fall through */ }
+    return null
+  },
   marketStatus: async (): Promise<MarketStatusResponse> => {
     try {
       const r = await fetch(`${API_BASE}/api/market/status`)
