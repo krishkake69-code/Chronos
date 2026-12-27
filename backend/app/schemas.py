@@ -219,22 +219,80 @@ class AnalystExplainResponse(BaseModel):
     suggested_actions: List[str]
 
 
-# --- Multi-User Auth & Personal Workspace Schemas (Q15) ---
+# --- Multi-User Auth & Personal Workspace Schemas (Q15 + Q16) ---
 
 class UserProfile(BaseModel):
     id: str
     email: str
     name: str
     picture: str = ""
+    email_verified: bool = False
+    onboarding_completed: bool = False
+    onboarding_skipped: bool = False
+    has_password: bool = False
+    auth_methods: List[str] = Field(default_factory=list)
     created_at: str
 
 
 class AuthStatusResponse(BaseModel):
     configured: bool
+    email_delivery_configured: bool = False
     provider: Literal["google"] = "google"
     authenticated: bool
     user: Optional[UserProfile] = None
     csrf_token: Optional[str] = None
+
+
+class RegisterRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+    confirm_password: str = Field(min_length=1, max_length=128)
+    accept_terms: bool = False
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=10, max_length=256)
+    password: str = Field(min_length=1, max_length=128)
+    confirm_password: str = Field(min_length=1, max_length=128)
+
+
+class VerifyEmailRequest(BaseModel):
+    token: str = Field(min_length=10, max_length=256)
+
+
+class LinkGoogleRequest(BaseModel):
+    link_token: str = Field(min_length=10, max_length=256)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class UpdateProfileRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: Optional[str] = Field(default=None, max_length=128)
+    new_password: str = Field(min_length=1, max_length=128)
+    confirm_password: str = Field(min_length=1, max_length=128)
+
+
+class DeleteAccountRequest(BaseModel):
+    current_password: Optional[str] = Field(default=None, max_length=128)
+    confirm_text: Optional[str] = Field(default=None, max_length=32)
+
+
+class OnboardingUpdateRequest(BaseModel):
+    completed: Optional[bool] = None
+    skipped: Optional[bool] = None
 
 
 class UserPreferences(BaseModel):
@@ -311,9 +369,24 @@ class SimulationHistoryItem(BaseModel):
     created_at: str
 
 
+class OptimizationHistoryCreateRequest(BaseModel):
+    portfolio_name: str = Field(default="", max_length=80)
+    constraints: Dict[str, object]
+    summary: Dict[str, object]
+
+
+class OptimizationHistoryItem(BaseModel):
+    id: str
+    portfolio_name: str
+    constraints: Dict[str, object]
+    summary: Dict[str, object]
+    created_at: str
+
+
 class WorkspaceResponse(BaseModel):
     portfolios: List[SavedPortfolio]
     saved_scenarios: List[SavedScenario]
     simulation_history: List[SimulationHistoryItem]
+    optimization_history: List[OptimizationHistoryItem] = Field(default_factory=list)
     preferences: UserPreferences
 

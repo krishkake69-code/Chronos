@@ -7,6 +7,7 @@ import type {
   DatasetSummary,
   FactorShock,
   NetworkEdge,
+  OptimizationHistoryItem,
   OptimizationResponse,
   SavedPortfolio,
   SavedScenario,
@@ -16,6 +17,7 @@ import type {
   SimulationHistoryItem,
   SimulationResponse,
   UserPreferences,
+  UserProfile,
   WorkspaceResponse,
 } from './types'
 
@@ -312,21 +314,54 @@ export const api = {
       const res = await fetch(`${API_BASE}/api/auth/status`, { credentials: 'include' })
       const ct = res.headers.get('content-type') ?? ''
       if (!res.ok || !ct.includes('application/json')) {
-        return { configured: false, provider: 'google', authenticated: false, user: null, csrf_token: null }
+        return { configured: false, email_delivery_configured: false, provider: 'google', authenticated: false, user: null, csrf_token: null }
       }
       const status = (await res.json()) as AuthStatusResponse
       setCsrfToken(status.csrf_token)
       return status
     } catch {
-      return { configured: false, provider: 'google', authenticated: false, user: null, csrf_token: null }
+      return { configured: false, email_delivery_configured: false, provider: 'google', authenticated: false, user: null, csrf_token: null }
     }
   },
+  register: async (body: { name: string; email: string; password: string; confirm_password: string; accept_terms: boolean }) => {
+    const res = await privateReq<{ user: UserProfile; csrf_token: string; email_sent: boolean; email_delivery_configured: boolean; verification_required: boolean }>('/api/auth/register', { method: 'POST', body: JSON.stringify(body) })
+    setCsrfToken(res.csrf_token)
+    return res
+  },
+  login: async (body: { email: string; password: string }) => {
+    const res = await privateReq<{ user: UserProfile; csrf_token: string }>('/api/auth/login', { method: 'POST', body: JSON.stringify(body) })
+    setCsrfToken(res.csrf_token)
+    return res
+  },
+  verifyEmail: (token: string) =>
+    privateReq<{ ok: boolean; verified: boolean }>('/api/auth/verify-email', { method: 'POST', body: JSON.stringify({ token }) }),
+  resendVerification: () =>
+    privateReq<{ ok: boolean; already_verified?: boolean; email_sent: boolean; email_delivery_configured: boolean }>('/api/auth/resend-verification', { method: 'POST' }),
+  forgotPassword: (email: string) =>
+    privateReq<{ ok: boolean; message: string; email_delivery_configured: boolean; email_sent: boolean }>('/api/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email }) }),
+  resetPassword: (body: { token: string; password: string; confirm_password: string }) =>
+    privateReq<{ ok: boolean; message: string }>('/api/auth/reset-password', { method: 'POST', body: JSON.stringify(body) }),
+  linkGoogle: async (body: { link_token: string; password: string }) => {
+    const res = await privateReq<{ user: UserProfile; csrf_token: string; linked: boolean }>('/api/auth/link-google', { method: 'POST', body: JSON.stringify(body) })
+    setCsrfToken(res.csrf_token)
+    return res
+  },
   logout: () => privateReq<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  updateProfile: (name: string) =>
+    privateReq<{ user: UserProfile }>('/api/account/profile', { method: 'PATCH', body: JSON.stringify({ name }) }),
+  changePassword: async (body: { current_password?: string; new_password: string; confirm_password: string }) => {
+    const res = await privateReq<{ ok: boolean; csrf_token: string; user: UserProfile }>('/api/account/password', { method: 'POST', body: JSON.stringify(body) })
+    setCsrfToken(res.csrf_token)
+    return res
+  },
   exportAccount: () => privateReq<Record<string, unknown>>('/api/account/export'),
-  deleteAccount: () => privateReq<{ ok: boolean; deleted: boolean }>('/api/account', { method: 'DELETE' }),
+  deleteAccount: (body: { current_password?: string; confirm_text?: string } = {}) =>
+    privateReq<{ ok: boolean; deleted: boolean }>('/api/account', { method: 'DELETE', body: JSON.stringify(body) }),
 
   // --- Multi-User Private Workspace Endpoints ---
   getWorkspace: () => privateReq<WorkspaceResponse>('/api/workspace'),
+  updateOnboarding: (body: { completed?: boolean; skipped?: boolean }) =>
+    privateReq<{ ok: boolean; user: UserProfile }>('/api/workspace/onboarding', { method: 'PATCH', body: JSON.stringify(body) }),
   createPortfolio: (body: { name: string; description?: string; weights?: Record<string, number>; clone_sample?: boolean; set_active?: boolean }) =>
     privateReq<SavedPortfolio>('/api/workspace/portfolios', { method: 'POST', body: JSON.stringify(body) }),
   updatePortfolio: (id: string, body: { name?: string; description?: string; weights?: Record<string, number>; is_active?: boolean }) =>
@@ -341,6 +376,8 @@ export const api = {
     privateReq<{ ok: boolean }>(`/api/workspace/scenarios/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   saveSimulation: (body: { model: string; n_paths: number; horizon_days: number; seed: number; portfolio_name?: string; summary: Record<string, unknown> }) =>
     privateReq<SimulationHistoryItem>('/api/workspace/simulations', { method: 'POST', body: JSON.stringify(body) }),
+  saveOptimization: (body: { portfolio_name?: string; constraints: Record<string, unknown>; summary: Record<string, unknown> }) =>
+    privateReq<OptimizationHistoryItem>('/api/workspace/optimizations', { method: 'POST', body: JSON.stringify(body) }),
   updatePreferences: (body: Partial<Pick<UserPreferences, 'default_model' | 'default_horizon' | 'last_module'>>) =>
     privateReq<UserPreferences>('/api/workspace/preferences', { method: 'PATCH', body: JSON.stringify(body) }),
 }

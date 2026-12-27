@@ -230,3 +230,69 @@ def logout_session(request: Request, response: Response) -> None:
     if sid:
         delete_session(sid)
     clear_session_cookie(response)
+
+
+# --- Password Hashing (PBKDF2-HMAC-SHA256, 100k iterations, unique 16-byte salt) ---
+PBKDF2_ITERATIONS = 100_000
+
+
+def validate_password_strength(password: str) -> Optional[str]:
+    if not password or len(password) < 10:
+        return "Password must be at least 10 characters long."
+    if len(password) > 128:
+        return "Password must be at most 128 characters long."
+    if not any(c.isupper() for c in password):
+        return "Password must include at least one uppercase letter."
+    if not any(c.islower() for c in password):
+        return "Password must include at least one lowercase letter."
+    if not any(c.isdigit() for c in password):
+        return "Password must include at least one number."
+    return None
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${_b64url_encode(salt)}${_b64url_encode(dk)}"
+
+
+def verify_password(password: str, stored_hash: Optional[str]) -> bool:
+    if not stored_hash:
+        return False
+    parts = stored_hash.split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+        return False
+    try:
+        iterations = int(parts[1])
+        salt = _b64url_decode(parts[2])
+        expected = _b64url_decode(parts[3])
+    except Exception:
+        return False
+    actual = hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"), salt, iterations)
+    return hmac.compare_digest(actual, expected)
+
+
+# Dummy hash for constant-time login checks when email is not registered
+DUMMY_PASSWORD_HASH = hash_password("ChronosDummyPassword1!")
+
+
+# --- Transactional Email (Resend API; never fakes delivery when unconfigured) ---
+def is_email_delivery_configured() -> bool:
+    return bool(os.environ.get("RESEND_API_KEY", "").strip() and os.environ.get("EMAIL_FROM", "").strip())
+
+
+def send_transactional_email(to_email: str, subject: str, html_body: str) -> bool:
+    api_key = os.environ.get("RESEND_API_KEY", "").strip()
+    sender = os.environ.get("EMAIL_FROM", "").strip()
+    if not api_key or not sender:
+        return False
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.post(
+                "https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={"from": sender, "to": [to_email], "subject": subject, "html": html_body},
+            )
+            return 200 <= resp.status_code < 300
+    except Exception:
+        return False

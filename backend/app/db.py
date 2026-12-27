@@ -1,4 +1,5 @@
 from __future__ import annotations
+import hashlib
 import json
 import os
 import secrets
@@ -12,12 +13,17 @@ DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "chronos.db"
 MAX_PORTFOLIOS_PER_USER = 25
 MAX_SCENARIOS_PER_USER = 50
 MAX_SIMULATIONS_PER_USER = 100
+MAX_OPTIMIZATIONS_PER_USER = 50
 SESSION_TTL_DAYS = 7
 OAUTH_STATE_TTL_MINUTES = 10
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _hash_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
 def _db_path() -> Path:
@@ -131,11 +137,96 @@ def init_db() -> None:
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 ("0001_multi_user_workspace", _now_iso()),
             )
+
+        if "0002_auth_onboarding" not in applied:
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "email_normalized" not in cols:
+                conn.execute("ALTER TABLE users ADD COLUMN email_normalized TEXT")
+            if "password_hash" not in cols:
+                conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
+            if "email_verified" not in cols:
+                conn.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0")
+            if "onboarding_completed" not in cols:
+                conn.execute("ALTER TABLE users ADD COLUMN onboarding_completed INTEGER NOT NULL DEFAULT 0")
+            if "onboarding_skipped" not in cols:
+                conn.execute("ALTER TABLE users ADD COLUMN onboarding_skipped INTEGER NOT NULL DEFAULT 0")
+
+            conn.execute("UPDATE users SET email_normalized = lower(email), email_verified = 1 WHERE email_normalized IS NULL")
+            conn.executescript(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_norm ON users(email_normalized);
+                CREATE TABLE IF NOT EXISTS auth_identities (
+                    provider TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (provider, subject)
+                );
+                INSERT OR IGNORE INTO auth_identities (provider, subject, user_id, created_at)
+                SELECT 'google', google_sub, id, created_at FROM users WHERE google_sub NOT LIKE 'local:%';
+                CREATE TABLE IF NOT EXISTS auth_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    purpose TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    used_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens(user_id);
+                CREATE TABLE IF NOT EXISTS pending_google_links (
+                    token_hash TEXT PRIMARY KEY,
+                    google_sub TEXT NOT NULL,
+                    email TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    picture TEXT NOT NULL DEFAULT '',
+                    expires_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS rate_limits (
+                    bucket TEXT PRIMARY KEY,
+                    count INTEGER NOT NULL,
+                    reset_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS optimization_history (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    portfolio_name TEXT NOT NULL DEFAULT '',
+                    constraints_json TEXT NOT NULL,
+                    summary_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_opt_history_user ON optimization_history(user_id);
+                """
+            )
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                ("0002_auth_onboarding", _now_iso()),
+            )
         conn.commit()
 
 
-# Ensure schema exists at import time (safe & idempotent)
 init_db()
+
+
+def _format_user_row(conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, Any]:
+    methods = [
+        r["provider"]
+        for r in conn.execute("SELECT provider FROM auth_identities WHERE user_id = ? ORDER BY provider", (row["id"],)).fetchall()
+    ]
+    has_pw = bool(row["password_hash"])
+    if has_pw and "password" not in methods:
+        methods.append("password")
+    return {
+        "id": row["id"],
+        "email": row["email"],
+        "name": row["name"],
+        "picture": row["picture"] or "",
+        "email_verified": bool(row["email_verified"]),
+        "onboarding_completed": bool(row["onboarding_completed"]),
+        "onboarding_skipped": bool(row["onboarding_skipped"]),
+        "has_password": has_pw,
+        "auth_methods": methods,
+        "created_at": row["created_at"],
+    }
 
 
 # --- Legacy audit/runs helpers (scoped to authenticated endpoint only) ---
@@ -163,40 +254,273 @@ def list_runs(limit: int = 20) -> List[Dict[str, Any]]:
     ]
 
 
-# --- Users & OAuth ---
+# --- Users & Identities ---
+def find_user_by_email(email: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    norm = (email or "").strip().lower()
+    if not norm:
+        return None
+    with _conn() as conn:
+        row = conn.execute("SELECT * FROM users WHERE email_normalized = ?", (norm,)).fetchone()
+        return dict(row) if row else None
+
+
+def find_user_by_id(user_id: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    with _conn() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return _format_user_row(conn, row) if row else None
+
+
+def find_user_raw_by_id(user_id: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    with _conn() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def find_user_by_google_sub(google_sub: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    with _conn() as conn:
+        ident = conn.execute(
+            "SELECT user_id FROM auth_identities WHERE provider = 'google' AND subject = ?",
+            (google_sub,),
+        ).fetchone()
+        if ident:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (ident["user_id"],)).fetchone()
+            return _format_user_row(conn, row) if row else None
+        row = conn.execute("SELECT * FROM users WHERE google_sub = ?", (google_sub,)).fetchone()
+        return _format_user_row(conn, row) if row else None
+
+
 def upsert_google_user(google_sub: str, email: str, name: str, picture: str = "") -> Dict[str, Any]:
     init_db()
     now = _now_iso()
     clean_email = (email or "").strip()[:254]
+    norm_email = clean_email.lower()
     clean_name = (name or clean_email.split("@")[0] or "User").strip()[:120]
     clean_picture = (picture or "").strip()[:512]
     with _conn() as conn:
-        existing = conn.execute(
+        ident = conn.execute(
+            "SELECT user_id FROM auth_identities WHERE provider = 'google' AND subject = ?",
+            (google_sub,),
+        ).fetchone()
+        existing = conn.execute("SELECT * FROM users WHERE id = ?", (ident["user_id"],)).fetchone() if ident else conn.execute(
             "SELECT * FROM users WHERE google_sub = ?", (google_sub,)
         ).fetchone()
         if existing:
             conn.execute(
-                "UPDATE users SET email = ?, name = ?, picture = ?, updated_at = ? WHERE id = ?",
-                (clean_email, clean_name, clean_picture, now, existing["id"]),
+                "UPDATE users SET email = ?, email_normalized = ?, name = ?, picture = ?, email_verified = 1, updated_at = ? WHERE id = ?",
+                (clean_email, norm_email, clean_name, clean_picture, now, existing["id"]),
             )
             user_id = existing["id"]
         else:
             user_id = f"usr_{secrets.token_urlsafe(12)}"
             conn.execute(
-                """INSERT INTO users (id, google_sub, email, name, picture, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (user_id, google_sub, clean_email, clean_name, clean_picture, now, now),
+                """INSERT INTO users (id, google_sub, email, email_normalized, name, picture, email_verified, onboarding_completed, onboarding_skipped, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?)""",
+                (user_id, google_sub, clean_email, norm_email, clean_name, clean_picture, now, now),
             )
             conn.execute(
                 """INSERT OR IGNORE INTO user_preferences (user_id, default_model, default_horizon, last_module, updated_at)
                    VALUES (?, 'student_t', 252, 'overview', ?)""",
                 (user_id, now),
             )
+        conn.execute(
+            "INSERT OR IGNORE INTO auth_identities (provider, subject, user_id, created_at) VALUES ('google', ?, ?, ?)",
+            (google_sub, user_id, now),
+        )
         conn.commit()
-        row = conn.execute("SELECT id, email, name, picture, created_at, updated_at FROM users WHERE id = ?", (user_id,)).fetchone()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return _format_user_row(conn, row)
+
+
+def create_email_user(name: str, email: str, password_hash: str) -> Dict[str, Any]:
+    init_db()
+    now = _now_iso()
+    user_id = f"usr_{secrets.token_urlsafe(12)}"
+    clean_email = email.strip()[:254]
+    norm_email = clean_email.lower()
+    clean_name = name.strip()[:120]
+    with _conn() as conn:
+        conn.execute(
+            """INSERT INTO users (id, google_sub, email, email_normalized, name, picture, password_hash, email_verified, onboarding_completed, onboarding_skipped, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, '', ?, 0, 0, 0, ?, ?)""",
+            (user_id, f"local:{user_id}", clean_email, norm_email, clean_name, password_hash, now, now),
+        )
+        conn.execute(
+            """INSERT OR IGNORE INTO user_preferences (user_id, default_model, default_horizon, last_module, updated_at)
+               VALUES (?, 'student_t', 252, 'overview', ?)""",
+            (user_id, now),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return _format_user_row(conn, row)
+
+
+def link_google_identity(user_id: str, google_sub: str, picture: str = "") -> Dict[str, Any]:
+    init_db()
+    now = _now_iso()
+    with _conn() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO auth_identities (provider, subject, user_id, created_at) VALUES ('google', ?, ?, ?)",
+            (google_sub, user_id, now),
+        )
+        if picture:
+            conn.execute(
+                "UPDATE users SET picture = CASE WHEN picture = '' THEN ? ELSE picture END, email_verified = 1, updated_at = ? WHERE id = ?",
+                (picture[:512], now, user_id),
+            )
+        else:
+            conn.execute("UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?", (now, user_id))
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return _format_user_row(conn, row)
+
+
+def set_user_password(user_id: str, password_hash: str) -> None:
+    init_db()
+    with _conn() as conn:
+        conn.execute(
+            "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+            (password_hash, _now_iso(), user_id),
+        )
+        conn.commit()
+
+
+def mark_email_verified(user_id: str) -> None:
+    init_db()
+    with _conn() as conn:
+        conn.execute(
+            "UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?",
+            (_now_iso(), user_id),
+        )
+        conn.commit()
+
+
+def update_user_profile(user_id: str, name: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    with _conn() as conn:
+        conn.execute(
+            "UPDATE users SET name = ?, updated_at = ? WHERE id = ?",
+            (name.strip()[:120], _now_iso(), user_id),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return _format_user_row(conn, row) if row else None
+
+
+def update_onboarding_status(user_id: str, completed: Optional[bool] = None, skipped: Optional[bool] = None) -> Optional[Dict[str, Any]]:
+    init_db()
+    with _conn() as conn:
+        cur = conn.execute("SELECT onboarding_completed, onboarding_skipped FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not cur:
+            return None
+        new_c = cur["onboarding_completed"] if completed is None else (1 if completed else 0)
+        new_s = cur["onboarding_skipped"] if skipped is None else (1 if skipped else 0)
+        conn.execute(
+            "UPDATE users SET onboarding_completed = ?, onboarding_skipped = ?, updated_at = ? WHERE id = ?",
+            (new_c, new_s, _now_iso(), user_id),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return _format_user_row(conn, row) if row else None
+
+
+# --- Single-use Auth Tokens (hashed at rest) ---
+def create_auth_token(user_id: str, purpose: str, ttl_minutes: int = 60) -> str:
+    init_db()
+    raw = secrets.token_urlsafe(32)
+    th = _hash_token(raw)
+    now = datetime.now(timezone.utc)
+    exp = (now + timedelta(minutes=ttl_minutes)).isoformat()
+    with _conn() as conn:
+        conn.execute("DELETE FROM auth_tokens WHERE expires_at < ?", (now.isoformat(),))
+        conn.execute(
+            "INSERT INTO auth_tokens (token_hash, user_id, purpose, expires_at, used_at, created_at) VALUES (?, ?, ?, ?, NULL, ?)",
+            (th, user_id, purpose, exp, now.isoformat()),
+        )
+        conn.commit()
+    return raw
+
+
+def consume_auth_token(raw_token: str, purpose: str) -> Optional[str]:
+    if not raw_token:
+        return None
+    init_db()
+    th = _hash_token(raw_token)
+    now = _now_iso()
+    with _conn() as conn:
+        row = conn.execute(
+            "SELECT user_id, expires_at, used_at FROM auth_tokens WHERE token_hash = ? AND purpose = ?",
+            (th, purpose),
+        ).fetchone()
+        if not row or row["used_at"] is not None or row["expires_at"] <= now:
+            return None
+        conn.execute("UPDATE auth_tokens SET used_at = ? WHERE token_hash = ?", (now, th))
+        conn.commit()
+        return str(row["user_id"])
+
+
+def create_pending_google_link(google_sub: str, email: str, name: str, picture: str = "") -> str:
+    init_db()
+    raw = secrets.token_urlsafe(32)
+    th = _hash_token(raw)
+    now = datetime.now(timezone.utc)
+    exp = (now + timedelta(minutes=15)).isoformat()
+    with _conn() as conn:
+        conn.execute("DELETE FROM pending_google_links WHERE expires_at < ?", (now.isoformat(),))
+        conn.execute(
+            """INSERT INTO pending_google_links (token_hash, google_sub, email, name, picture, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (th, google_sub, email.strip()[:254], name.strip()[:120], (picture or "")[:512], exp),
+        )
+        conn.commit()
+    return raw
+
+
+def consume_pending_google_link(raw_token: str, delete: bool = True) -> Optional[Dict[str, Any]]:
+    if not raw_token:
+        return None
+    init_db()
+    th = _hash_token(raw_token)
+    now = _now_iso()
+    with _conn() as conn:
+        row = conn.execute("SELECT * FROM pending_google_links WHERE token_hash = ?", (th,)).fetchone()
+        if not row or row["expires_at"] <= now:
+            if row:
+                conn.execute("DELETE FROM pending_google_links WHERE token_hash = ?", (th,))
+                conn.commit()
+            return None
+        if delete:
+            conn.execute("DELETE FROM pending_google_links WHERE token_hash = ?", (th,))
+            conn.commit()
         return dict(row)
 
 
+# --- Rate Limiting ---
+def check_rate_limit(bucket: str, limit: int, window_seconds: int = 300) -> bool:
+    init_db()
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    with _conn() as conn:
+        row = conn.execute("SELECT count, reset_at FROM rate_limits WHERE bucket = ?", (bucket,)).fetchone()
+        if not row or row["reset_at"] <= now_iso:
+            reset_at = (now + timedelta(seconds=window_seconds)).isoformat()
+            conn.execute(
+                "INSERT INTO rate_limits (bucket, count, reset_at) VALUES (?, 1, ?) ON CONFLICT(bucket) DO UPDATE SET count = 1, reset_at = excluded.reset_at",
+                (bucket, reset_at),
+            )
+            conn.commit()
+            return True
+        if row["count"] >= limit:
+            return False
+        conn.execute("UPDATE rate_limits SET count = count + 1 WHERE bucket = ?", (bucket,))
+        conn.commit()
+        return True
+
+
+# --- OAuth State ---
 def create_oauth_state(code_verifier: str, nonce: str, redirect_to: str = "/") -> str:
     init_db()
     state = secrets.token_urlsafe(32)
@@ -222,9 +546,7 @@ def consume_oauth_state(state: str) -> Optional[Dict[str, Any]]:
         ).fetchone()
         conn.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
         conn.commit()
-    if not row:
-        return None
-    if row["expires_at"] < now:
+    if not row or row["expires_at"] < now:
         return None
     return dict(row)
 
@@ -258,11 +580,8 @@ def get_session_with_user(session_id: str) -> Optional[Dict[str, Any]]:
     now = _now_iso()
     with _conn() as conn:
         row = conn.execute(
-            """SELECT s.id AS session_id, s.csrf_token, s.expires_at,
-                      u.id AS user_id, u.email, u.name, u.picture, u.created_at
-               FROM sessions s
-               JOIN users u ON u.id = s.user_id
-               WHERE s.id = ?""",
+            """SELECT s.id AS session_id, s.csrf_token, s.expires_at, s.user_id
+               FROM sessions s WHERE s.id = ?""",
             (session_id,),
         ).fetchone()
         if not row:
@@ -271,6 +590,10 @@ def get_session_with_user(session_id: str) -> Optional[Dict[str, Any]]:
             conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             conn.commit()
             return None
+        u_row = conn.execute("SELECT * FROM users WHERE id = ?", (row["user_id"],)).fetchone()
+        if not u_row:
+            return None
+        user_dict = _format_user_row(conn, u_row)
     return {
         "session": {
             "id": row["session_id"],
@@ -278,13 +601,7 @@ def get_session_with_user(session_id: str) -> Optional[Dict[str, Any]]:
             "csrf_token": row["csrf_token"],
             "expires_at": row["expires_at"],
         },
-        "user": {
-            "id": row["user_id"],
-            "email": row["email"],
-            "name": row["name"],
-            "picture": row["picture"],
-            "created_at": row["created_at"],
-        },
+        "user": user_dict,
     }
 
 
@@ -294,6 +611,16 @@ def delete_session(session_id: str) -> None:
     init_db()
     with _conn() as conn:
         conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        conn.commit()
+
+
+def delete_all_user_sessions(user_id: str, except_session_id: Optional[str] = None) -> None:
+    init_db()
+    with _conn() as conn:
+        if except_session_id:
+            conn.execute("DELETE FROM sessions WHERE user_id = ? AND id != ?", (user_id, except_session_id))
+        else:
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
         conn.commit()
 
 
@@ -412,7 +739,7 @@ def delete_portfolio(user_id: str, portfolio_id: str) -> bool:
         return cur.rowcount > 0
 
 
-# --- Saved Scenarios (strictly user_id scoped) ---
+# --- Saved Scenarios ---
 def _scenario_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
     return {
         "id": row["id"],
@@ -466,7 +793,7 @@ def delete_saved_scenario(user_id: str, scenario_record_id: str) -> bool:
         return cur.rowcount > 0
 
 
-# --- Simulation History (strictly user_id scoped) ---
+# --- Simulation History ---
 def _sim_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
     return {
         "id": row["id"],
@@ -508,7 +835,6 @@ def create_simulation_history(
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (hid, user_id, model, int(n_paths), int(horizon_days), int(seed), portfolio_name.strip()[:80], json.dumps(summary), now),
         )
-        # Keep history bounded per user
         conn.execute(
             """DELETE FROM simulation_history WHERE user_id = ? AND id NOT IN (
                    SELECT id FROM simulation_history WHERE user_id = ? ORDER BY created_at DESC LIMIT ?
@@ -518,6 +844,51 @@ def create_simulation_history(
         conn.commit()
         row = conn.execute("SELECT * FROM simulation_history WHERE id = ? AND user_id = ?", (hid, user_id)).fetchone()
     return _sim_row_to_dict(row)
+
+
+# --- Optimization History ---
+def list_optimization_history(user_id: str) -> List[Dict[str, Any]]:
+    init_db()
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM optimization_history WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+            (user_id, MAX_OPTIMIZATIONS_PER_USER),
+        ).fetchall()
+    return [
+        {
+            "id": r["id"],
+            "portfolio_name": r["portfolio_name"],
+            "constraints": json.loads(r["constraints_json"]),
+            "summary": json.loads(r["summary_json"]),
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
+
+
+def create_optimization_history(
+    user_id: str,
+    portfolio_name: str,
+    constraints: Dict[str, Any],
+    summary: Dict[str, Any],
+) -> Dict[str, Any]:
+    init_db()
+    now = _now_iso()
+    oid = f"opt_{secrets.token_urlsafe(10)}"
+    with _conn() as conn:
+        conn.execute(
+            """INSERT INTO optimization_history (id, user_id, portfolio_name, constraints_json, summary_json, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (oid, user_id, portfolio_name.strip()[:80], json.dumps(constraints), json.dumps(summary), now),
+        )
+        conn.commit()
+    return {
+        "id": oid,
+        "portfolio_name": portfolio_name.strip()[:80],
+        "constraints": constraints,
+        "summary": summary,
+        "created_at": now,
+    }
 
 
 # --- User Preferences ---
@@ -573,21 +944,17 @@ def get_workspace(user_id: str) -> Dict[str, Any]:
         "portfolios": list_portfolios(user_id),
         "saved_scenarios": list_saved_scenarios(user_id),
         "simulation_history": list_simulation_history(user_id),
+        "optimization_history": list_optimization_history(user_id),
         "preferences": get_user_preferences(user_id),
     }
 
 
 def export_user_data(user_id: str) -> Optional[Dict[str, Any]]:
-    init_db()
-    with _conn() as conn:
-        user = conn.execute(
-            "SELECT id, email, name, picture, created_at, updated_at FROM users WHERE id = ?",
-            (user_id,),
-        ).fetchone()
+    user = find_user_by_id(user_id)
     if not user:
         return None
     return {
         "exported_at": _now_iso(),
-        "user": dict(user),
+        "user": user,
         "workspace": get_workspace(user_id),
     }

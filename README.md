@@ -1,23 +1,19 @@
 # CHRONOS — Financial Digital Twin & Systemic Risk Intelligence
 
-**Release:** `v1.5.0-rc1` · **Tagline:** *See Risk Before It Spreads.*
+**Release:** `v1.6.0-rc1` · **Tagline:** *See Risk Before It Spreads.*
 
-Multi-user spatial financial intelligence platform combining a 3D cross-asset digital twin, fat-tailed Monte Carlo simulation (GBM, Student-t, GARCH(1,1)), bounded systemic contagion scenarios, constrained CVaR/Markowitz/Ledoit-Wolf portfolio optimization, zero-lookahead walk-forward backtesting, and optional Google OAuth 2.0 / OIDC personal workspaces.
+Multi-user spatial financial intelligence platform featuring a 3D cross-asset digital twin, fat-tailed Monte Carlo simulation (GBM, Student-t, GARCH(1,1)), bounded systemic contagion scenarios, constrained CVaR/Markowitz/Ledoit-Wolf portfolio optimization, zero-lookahead walk-forward backtesting, Google OAuth 2.0 / OIDC (PKCE `S256`), email/password auth (PBKDF2-SHA256), verified account linking, and isolated private workspaces.
 
-## Product Modes
-- **Guest (Sample Workspace):** Opens immediately with zero login required. Full access to all 9 modules using calibrated offline synthetic data (seed `2026`).
-- **Authenticated Personal Workspace:** Sign in with Google (`openid email profile` only, PKCE `S256`) to create, rename, duplicate, and delete portfolios, save custom stress scenarios, log reproducible simulation history, export JSON data, or delete your account and all data.
+## User Modes
+- **Guest (Sample Workspace):** Opens immediately with zero login required and full access to all 9 modules using calibrated offline synthetic data (seed `2026`).
+- **New User Onboarding:** First-time authenticated users receive a clean isolated workspace with optional **Explore walkthrough**, **Create my first portfolio** (with optional sample import), or **Skip for now** (persisted server-side).
+- **Returning User:** Recovers saved portfolios, weight edits, scenarios, simulation/optimization history, and preferences. Optional walkthrough replay is inside **Help** / profile menu.
 
-## Quick Start (Local)
+## Quick Start
 ```sh
-# Terminal 1 — FastAPI backend (Python 3.11+)
-cd backend && pip install -r requirements.txt
-python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-
-# Terminal 2 — React + Vite frontend
+cd backend && pip install -r requirements.txt && python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 cd frontend && npm install && npm run dev
 ```
-Open `http://localhost:5173`.
 
 ## Verification
 ```sh
@@ -25,11 +21,4 @@ cd backend && python3 -m pytest -v tests/
 cd frontend && node --check worker/index.js && npm run build
 ```
 
-## Documentation
-- [DEPLOYMENT.md](DEPLOYMENT.md) — Google OAuth setup, Cloudflare D1 migrations, Worker secrets & deploy
-- [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) — Security, responsive, and release gate status
-- [PROGRESS.md](PROGRESS.md) — Milestone history
-- [METHODOLOGY.md](METHODOLOGY.md) — Quantitative equations, covariance regularization & limitations
-
-## Disclosure
-CHRONOS is a **financial research and educational platform**, not investment advisory or a certified trading service. Built-in market series are deterministic offline synthetic calibrated datasets; hypothetical stress tests are conditional vulnerability analyses, never market forecasts.
+See [DEPLOYMENT.md](DEPLOYMENT.md) for Cloudflare D1 migrations (`0001_init.sql`, `0002_auth_onboarding.sql`), Google OAuth, and Resend email configuration. See [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for release gates.

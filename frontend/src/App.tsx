@@ -10,16 +10,18 @@ import {
   Compass,
   Cpu,
   Globe,
+  HelpCircle,
   LogOut,
   MoreHorizontal,
   Settings,
+  Shield,
   ShieldAlert,
   TrendingUp,
   User,
   X,
 } from 'lucide-react'
 import { api, setCsrfToken } from './api'
-import { AuthModal, LegalModal } from './components/AuthModal'
+import { AuthModal, LegalModal, type AuthMode } from './components/AuthModal'
 import {
   AllocationBarChart,
   BacktestChart,
@@ -31,7 +33,7 @@ import {
   SectorImpactChart,
 } from './components/Charts'
 import { DigitalTwin3D } from './components/DigitalTwin3D'
-import { WorkspaceModal } from './components/WorkspaceModal'
+import { WorkspaceModal, type WorkspaceTab } from './components/WorkspaceModal'
 import type {
   AnalystExplainResponse,
   AnalystParseResponse,
@@ -46,6 +48,7 @@ import type {
   ScenarioResponse,
   SimulationResponse,
   UserPreferences,
+  UserProfile,
   WorkspaceResponse,
 } from './types'
 
@@ -126,6 +129,7 @@ export default function App() {
   // Authentication & Personal Workspace state
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse>({
     configured: false,
+    email_delivery_configured: false,
     provider: 'google',
     authenticated: false,
     user: null,
@@ -134,10 +138,16 @@ export default function App() {
   const [workspace, setWorkspace] = useState<WorkspaceResponse | null>(null)
   const [activePortfolioId, setActivePortfolioId] = useState<string | null>(null)
   const [authModalOpen, setAuthModalOpen] = useState(false)
+  const [authMode, setAuthMode] = useState<AuthMode>('login')
   const [authError, setAuthError] = useState<string | null>(null)
+  const [resetToken, setResetToken] = useState<string | null>(null)
+  const [linkToken, setLinkToken] = useState<string | null>(null)
+  const [linkEmail, setLinkEmail] = useState<string | null>(null)
   const [legalTab, setLegalTab] = useState<'privacy' | 'terms' | null>(null)
   const [profileMenuOpen, setProfileMenuOpen] = useState(false)
-  const [workspaceModalTab, setWorkspaceModalTab] = useState<'workspace' | 'settings' | null>(null)
+  const [workspaceModalTab, setWorkspaceModalTab] = useState<WorkspaceTab | null>(null)
+  const [walkthroughStep, setWalkthroughStep] = useState<number>(0)
+  const walkthroughRef = useRef(false)
 
   const showNotice = (text: string) => {
     setNotice(text)
@@ -220,8 +230,30 @@ export default function App() {
     const params = new URLSearchParams(window.location.search)
     const errParam = params.get('auth_error')
     const okParam = params.get('auth')
-    if (errParam) {
+    const vTok = params.get('verify_token')
+    const rTok = params.get('reset_token')
+    const lTok = params.get('link_token')
+    const lEmail = params.get('link_email')
+
+    if (vTok) {
+      window.history.replaceState({}, '', window.location.pathname)
+      void api.verifyEmail(vTok)
+        .then(() => showNotice('Email verified successfully.'))
+        .catch(e => setError(e instanceof Error ? e.message : 'Verification failed.'))
+    } else if (rTok) {
+      setResetToken(rTok)
+      setAuthMode('reset')
+      setAuthModalOpen(true)
+      window.history.replaceState({}, '', window.location.pathname)
+    } else if (lTok) {
+      setLinkToken(lTok)
+      setLinkEmail(lEmail)
+      setAuthMode('link')
+      setAuthModalOpen(true)
+      window.history.replaceState({}, '', window.location.pathname)
+    } else if (errParam) {
       setAuthError(errParam)
+      setAuthMode('login')
       setAuthModalOpen(true)
       window.history.replaceState({}, '', window.location.pathname)
     } else if (okParam === 'success') {
@@ -412,8 +444,93 @@ export default function App() {
     showNotice('Signed out. Exploring Sample Workspace.')
   }
 
-  const handleDeleteAccount = async () => {
-    await api.deleteAccount()
+  const handleAuthenticated = async (user: UserProfile, csrfToken: string) => {
+    setCsrfToken(csrfToken)
+    setAuthStatus(prev => ({ ...prev, authenticated: true, user, csrf_token: csrfToken }))
+    setAuthModalOpen(false)
+    setAuthError(null)
+    setLinkToken(null)
+    await loadWorkspace().catch(() => undefined)
+    showNotice(`Welcome, ${user.name.split(' ')[0]}.`)
+  }
+
+  const handleUpdateOnboarding = async (payload: { completed?: boolean; skipped?: boolean }) => {
+    if (!authStatus.authenticated) return
+    const res = await api.updateOnboarding(payload)
+    setAuthStatus(prev => ({ ...prev, user: res.user }))
+  }
+
+  // Optional isolated guided walkthrough (uses sample data; never deletes or modifies personal portfolios)
+  const startGuidedWalkthrough = async () => {
+    walkthroughRef.current = false
+    setWalkthroughStep(1)
+    setView('universe')
+    const def = await api.defaultPortfolio()
+    const sc = await api.runScenario({ scenario_id: 'combined_macro', weights: def.weights })
+    if (walkthroughRef.current) return
+    setScenario(sc)
+    setContagionStep(0)
+    for (let s = 1; s < sc.contagion_timeline.length; s++) {
+      await new Promise(r => setTimeout(r, 380))
+      if (walkthroughRef.current) return
+      setContagionStep(s)
+    }
+    setWalkthroughStep(2)
+    setView('futures')
+    const sRes = await api.simulate({ weights: def.weights, n_paths: 10000, horizon_days: 252, model: 'student_t', seed: 42, use_ledoit_wolf: true })
+    if (walkthroughRef.current) return
+    setSim(sRes)
+    setWalkthroughStep(3)
+    setView('optimizer')
+    const oRes = await api.optimize({ min_weight: 0, max_weight: 0.35, transaction_cost_bps: 10, current_weights: def.weights })
+    if (walkthroughRef.current) return
+    setOpt(oRes)
+    setWalkthroughStep(4)
+    if (authStatus.authenticated) {
+      await handleUpdateOnboarding({ completed: true }).catch(() => undefined)
+    }
+    // Restore user's active portfolio safely
+    const active = workspace?.portfolios.find(p => p.is_active)
+    if (active) setWeights(active.weights)
+  }
+
+  const handleUpdatePortfolioWeights = async (id: string, nextWeights: Record<string, number>) => {
+    const updated = await api.updatePortfolio(id, { weights: nextWeights })
+    if (activePortfolioId === id) {
+      setWeights(updated.weights)
+      const sc = await api.runScenario({ scenario_id: scenario?.scenario_id ?? 'combined_macro', weights: updated.weights })
+      setScenario(sc)
+      setContagionStep(sc.contagion_timeline.length - 1)
+    }
+    await loadWorkspace()
+  }
+
+  const handleUpdateProfile = async (name: string) => {
+    const res = await api.updateProfile(name)
+    setAuthStatus(prev => ({ ...prev, user: res.user }))
+  }
+
+  const handleChangePassword = async (currentPassword: string | undefined, newPassword: string, confirmPassword: string) => {
+    const res = await api.changePassword({ current_password: currentPassword, new_password: newPassword, confirm_password: confirmPassword })
+    setCsrfToken(res.csrf_token)
+    setAuthStatus(prev => ({ ...prev, user: res.user, csrf_token: res.csrf_token }))
+  }
+
+  const handleSaveCurrentOptimization = async () => {
+    if (!authStatus.authenticated) { setAuthMode('login'); setAuthModalOpen(true); return }
+    if (!opt) return
+    const best = opt.portfolios.find(p => p.id === compareOptId) ?? opt.portfolios[0]
+    await api.saveOptimization({
+      portfolio_name: activePortfolio?.name || 'Sample Workspace',
+      constraints: opt.constraints,
+      summary: { strategy: best?.name, sharpe: best?.sharpe_ratio, cvar_95: best?.cvar_95_annual },
+    })
+    await loadWorkspace()
+    showNotice('Optimization snapshot saved.')
+  }
+
+  const handleDeleteAccount = async (currentPassword?: string, confirmText?: string) => {
+    await api.deleteAccount({ current_password: currentPassword, confirm_text: confirmText })
     setCsrfToken(null)
     setAuthStatus(prev => ({ ...prev, authenticated: false, user: null, csrf_token: null }))
     setWorkspace(null)
@@ -512,13 +629,22 @@ export default function App() {
                       <div className="text-[10.5px] text-[#8E919B] truncate">{authStatus.user.email}</div>
                     </div>
                     <button type="button" onClick={() => { setProfileMenuOpen(false); setWorkspaceModalTab('workspace') }} className="flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-white/6 text-left">
-                      <User className="w-3.5 h-3.5 text-[#D8B77A]" /> Personal Workspace
+                      <User className="w-3.5 h-3.5 text-[#D8B77A]" /> My Workspace
                     </button>
                     <button type="button" onClick={() => { setProfileMenuOpen(false); setWorkspaceModalTab('settings') }} className="flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-white/6 text-left">
                       <Settings className="w-3.5 h-3.5 text-[#8E919B]" /> Account Settings
                     </button>
-                    <button type="button" onClick={() => { setProfileMenuOpen(false); setLegalTab('privacy') }} className="flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-white/6 text-left text-[#8E919B]">
-                      Privacy &amp; Terms
+                    <button type="button" onClick={() => { setProfileMenuOpen(false); setWorkspaceModalTab('security') }} className="flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-white/6 text-left">
+                      <Shield className="w-3.5 h-3.5 text-[#8E919B]" /> Security
+                    </button>
+                    <button type="button" onClick={() => { setProfileMenuOpen(false); setWorkspaceModalTab('preferences') }} className="flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-white/6 text-left">
+                      <Compass className="w-3.5 h-3.5 text-[#8E919B]" /> Preferences
+                    </button>
+                    <button type="button" onClick={() => { setProfileMenuOpen(false); void startGuidedWalkthrough() }} className="flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-white/6 text-left">
+                      <HelpCircle className="w-3.5 h-3.5 text-[#8E919B]" /> Guided Walkthrough
+                    </button>
+                    <button type="button" onClick={() => { setProfileMenuOpen(false); setWorkspaceModalTab('help') }} className="flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-white/6 text-left text-[#8E919B]">
+                      Help &amp; Disclosures
                     </button>
                     <button type="button" onClick={() => void handleLogout()} className="flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-[#FF657C]/10 text-[#FF657C] text-left mt-0.5">
                       <LogOut className="w-3.5 h-3.5" /> Sign out
@@ -527,13 +653,22 @@ export default function App() {
                 )}
               </div>
             ) : (
-              <button
-                type="button"
-                onClick={() => { setAuthError(null); setAuthModalOpen(true) }}
-                className="min-h-[40px] px-4 rounded-full border border-[#D8B77A]/55 bg-[#D8B77A]/12 text-[#D8B77A] font-semibold text-xs hover:bg-[#D8B77A] hover:text-[#050507] transition"
-              >
-                Sign in
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => { setAuthError(null); setAuthMode('register'); setAuthModalOpen(true) }}
+                  className="hidden sm:inline-flex min-h-[40px] items-center px-3.5 rounded-full border border-white/15 bg-white/[0.03] text-[#F5F1E8] text-xs font-medium hover:border-[#D8B77A]/50 transition"
+                >
+                  Create account
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setAuthError(null); setAuthMode('login'); setAuthModalOpen(true) }}
+                  className="min-h-[40px] px-4 rounded-full border border-[#D8B77A]/55 bg-[#D8B77A]/12 text-[#D8B77A] font-semibold text-xs hover:bg-[#D8B77A] hover:text-[#050507] transition"
+                >
+                  Sign in
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -864,6 +999,11 @@ export default function App() {
                     <button type="button" onClick={() => void runOpt()} className="min-h-[38px] px-4 rounded-full bg-[#D8B77A] text-[#050507] font-semibold">
                       Optimize
                     </button>
+                    {opt && (
+                      <button type="button" onClick={() => void handleSaveCurrentOptimization()} className="min-h-[38px] px-3 rounded-full border border-white/15 bg-white/5 inline-flex items-center gap-1.5">
+                        <BookmarkPlus className="w-3.5 h-3.5 text-[#D8B77A]" /> Save Snapshot
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1228,11 +1368,83 @@ export default function App() {
         </div>
       )}
 
+      {/* Optional Guided Walkthrough Banner (only when started by user or onboarding) */}
+      {walkthroughStep > 0 && (
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-40 spatial-panel rounded-full px-4 py-1.5 flex items-center gap-3 text-[11px] max-w-[92vw]">
+          <span className="text-[#D8B77A] font-medium truncate">
+            {walkthroughStep === 1 && 'Walkthrough 1/3 · Sample contagion shock propagating across sectors'}
+            {walkthroughStep === 2 && 'Walkthrough 2/3 · 10,000 correlated Student-t future paths'}
+            {walkthroughStep === 3 && 'Walkthrough 3/3 · Portfolio optimization risk/return trade-offs'}
+            {walkthroughStep === 4 && 'Walkthrough complete · Your personal data was untouched'}
+          </span>
+          <button
+            type="button"
+            onClick={() => { walkthroughRef.current = true; setWalkthroughStep(0) }}
+            aria-label="Close walkthrough banner"
+            className="text-[#8E919B] hover:text-[#F5F1E8]"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* First-Time Authenticated User Onboarding Overlay */}
+      {authStatus.authenticated && authStatus.user && !authStatus.user.onboarding_completed && !authStatus.user.onboarding_skipped && !introMounted && (
+        <div className="fixed inset-0 z-[65] flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="Welcome onboarding">
+          <div className="backdrop-enter fixed inset-0 bg-black/75 backdrop-blur-sm" />
+          <div className="spatial-enter relative w-full max-w-lg rounded-3xl border border-[#D8B77A]/30 bg-[#0B0B0F] p-7 sm:p-8 shadow-2xl space-y-5">
+            <div>
+              <div className="text-[10.5px] tracking-[0.22em] uppercase text-[#D8B77A]">Private Workspace Ready</div>
+              <h2 className="font-display text-3xl text-[#F5F1E8] mt-1.5">Welcome, {firstName}</h2>
+              <p className="text-xs text-[#8E919B] mt-2 leading-relaxed">
+                Your workspace is completely isolated and starts empty. Choose how you would like to begin:
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => { void startGuidedWalkthrough() }}
+                className="min-h-[84px] rounded-2xl border border-white/12 bg-[#101014] p-4 text-left hover:border-[#D8B77A]/55 transition"
+              >
+                <div className="text-sm font-semibold text-[#F5F1E8]">Explore walkthrough</div>
+                <div className="text-[11px] text-[#8E919B] mt-1">Tour sample contagion, Monte Carlo &amp; optimization.</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void handleUpdateOnboarding({ completed: true }).catch(() => undefined)
+                  setWorkspaceModalTab('workspace')
+                }}
+                className="min-h-[84px] rounded-2xl border border-[#D8B77A]/45 bg-[#D8B77A]/10 p-4 text-left hover:bg-[#D8B77A]/18 transition"
+              >
+                <div className="text-sm font-semibold text-[#D8B77A]">Create my first portfolio</div>
+                <div className="text-[11px] text-[#E8DCC4]/80 mt-1">Start custom or optionally import the sample portfolio.</div>
+              </button>
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => void handleUpdateOnboarding({ skipped: true }).catch(() => undefined)}
+                className="text-xs text-[#8E919B] hover:text-[#F5F1E8]"
+              >
+                Skip for now
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Auth & Legal Modals */}
       <AuthModal
         open={authModalOpen}
+        mode={authMode}
         authStatus={authStatus}
         authError={authError}
+        resetToken={resetToken}
+        linkToken={linkToken}
+        linkEmail={linkEmail}
+        onChangeMode={m => { setAuthMode(m); setAuthError(null) }}
+        onAuthenticated={handleAuthenticated}
         onClose={() => setAuthModalOpen(false)}
         onOpenLegal={tab => setLegalTab(tab)}
       />
@@ -1244,17 +1456,24 @@ export default function App() {
           open
           initialTab={workspaceModalTab}
           user={authStatus.user}
+          assets={data.assets}
           workspace={workspace}
           activePortfolioId={activePortfolioId}
+          emailDeliveryConfigured={authStatus.email_delivery_configured}
           onClose={() => setWorkspaceModalTab(null)}
           onSelectPortfolio={p => void handleSelectPortfolio(p)}
           onCreatePortfolio={handleCreatePortfolio}
+          onUpdatePortfolioWeights={handleUpdatePortfolioWeights}
           onRenamePortfolio={handleRenamePortfolio}
           onDuplicatePortfolio={handleDuplicatePortfolio}
           onDeletePortfolio={handleDeletePortfolio}
           onLoadScenario={handleLoadSavedScenario}
           onDeleteScenario={handleDeleteSavedScenario}
+          onUpdateProfile={handleUpdateProfile}
+          onResendVerification={() => api.resendVerification()}
+          onChangePassword={handleChangePassword}
           onUpdatePreferences={handleUpdatePreferences}
+          onStartWalkthrough={() => void startGuidedWalkthrough()}
           onExport={handleExport}
           onLogout={handleLogout}
           onDeleteAccount={handleDeleteAccount}

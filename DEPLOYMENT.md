@@ -1,48 +1,46 @@
-# Deployment & Authentication Guide
+# Deployment & Authentication Guide (Q16)
 
 ## 1. Local Development
 ```sh
-# Backend
 cd backend && pip install -r requirements.txt
 python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
-# Frontend
 cd frontend && npm install && npm run dev
 ```
-Without Google OAuth env vars, `/api/auth/status` returns `configured: false` and the public Sample Workspace operates normally.
 
-## 2. Google Cloud Console OAuth 2.0 Setup
-1. Open Google Cloud Console → **APIs & Services → Credentials → Create Credentials → OAuth client ID** (Web application).
-2. Configure OAuth consent screen with scopes **`openid`**, **`email`**, and **`profile`** only.
-3. Add **Authorized redirect URIs**:
-   - Local FastAPI: `http://127.0.0.1:8000/api/auth/google/callback`
-   - Cloudflare Worker: `https://<your-worker-domain>/api/auth/google/callback`
-4. Copy the generated `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
-
-## 3. Cloudflare Workers + D1 Multi-User Deployment
+## 2. Database Migrations (Cloudflare D1)
+Apply both migrations in order:
 ```sh
 cd frontend
-
-# 1. Create D1 database
-npx wrangler d1 create chronos-db
-
-# 2. Uncomment "d1_databases" in frontend/wrangler.jsonc and paste the returned database_id
-
-# 3. Apply database schema migration
 npx wrangler d1 migrations apply chronos-db --remote
+# Or execute frontend/migrations/0001_init.sql then 0002_auth_onboarding.sql in D1 Console.
+```
+FastAPI automatically applies both migrations idempotently at startup via `init_db()`.
 
-# 4. Configure secrets (never commit these values)
-npx wrangler secret put GOOGLE_CLIENT_ID
-npx wrangler secret put GOOGLE_CLIENT_SECRET
-npx wrangler secret put GOOGLE_REDIRECT_URI   # https://<your-worker-domain>/api/auth/google/callback
-npx wrangler secret put FRONTEND_URL          # https://<your-worker-domain>
+## 3. Google OAuth 2.0 Setup
+1. Google Cloud Console → **Google Auth Platform → Clients → Web application**.
+2. Authorized redirect URI:
+   - Production: `https://chronos.krishkake69.workers.dev/api/auth/google/callback`
+   - Local: `http://127.0.0.1:8000/api/auth/google/callback`
+3. Scopes: `openid`, `email`, `profile` only.
+4. Set secrets in Cloudflare:
+   ```sh
+   npx wrangler secret put GOOGLE_CLIENT_ID
+   npx wrangler secret put GOOGLE_CLIENT_SECRET
+   ```
+   (`FRONTEND_URL` and `GOOGLE_REDIRECT_URI` are already configured as non-secret `vars` in `frontend/wrangler.jsonc`.)
 
-# 5. Build and deploy
-npm run build && npx wrangler deploy
+## 4. Transactional Email Provider (Resend — optional)
+Required for live email verification and password reset delivery (app honestly reports unconfigured status until set):
+```sh
+npx wrangler secret put RESEND_API_KEY
+npx wrangler secret put EMAIL_FROM   # e.g. noreply@your-verified-domain.com
 ```
 
-## 4. Optional Live FastAPI Backend (Render)
-Set `BACKEND_URL` on the Cloudflare Worker (or `VITE_API_URL` at Vite build time) to proxy quantitative endpoints to Render (`render.yaml`). When unset, Cloudflare serves the verified static snapshot at `/data/static_snapshot.json` while `/api/auth/*`, `/api/account*`, and `/api/workspace*` run on the Worker + D1.
+## 5. Build & Deploy
+```sh
+cd frontend && npm run build && npx wrangler deploy
+```
 
-## 5. Required Environment Variables
-See [.env.example](.env.example): `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `FRONTEND_URL`, `CORS_ORIGINS`, `COOKIE_SECURE`, `CHRONOS_DB_PATH`, `VITE_API_URL`, `GEMINI_API_KEY`.
+## 6. Required Environment Variables
+See [.env.example](.env.example). Never commit actual secret values.

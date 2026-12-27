@@ -187,11 +187,17 @@ export interface UserProfile {
   email: string
   name: string
   picture: string
+  email_verified: boolean
+  onboarding_completed: boolean
+  onboarding_skipped: boolean
+  has_password: boolean
+  auth_methods: string[]
   created_at: string
 }
 
 export interface AuthStatusResponse {
   configured: boolean
+  email_delivery_configured: boolean
   provider: 'google'
   authenticated: boolean
   user: UserProfile | null
@@ -235,9 +241,18 @@ export interface SimulationHistoryItem {
   created_at: string
 }
 
+export interface OptimizationHistoryItem {
+  id: string
+  portfolio_name: string
+  constraints: Record<string, unknown>
+  summary: Record<string, unknown>
+  created_at: string
+}
+
 export interface WorkspaceResponse {
   portfolios: SavedPortfolio[]
   saved_scenarios: SavedScenario[]
   simulation_history: SimulationHistoryItem[]
+  optimization_history: OptimizationHistoryItem[]
   preferences: UserPreferences
 }
