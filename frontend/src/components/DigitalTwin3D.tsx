@@ -457,19 +457,19 @@ export function DigitalTwin3D({
   }
 
   return (
-    <div ref={containerRef} className={`relative flex flex-col ${isFullscreen ? 'h-[100dvh] bg-[#050507] p-4' : 'h-full'}`}>
-      {/* Mobile compact toolbar: horizontal sector chips + single Filters button */}
-      <div className={`${fullViewport && !isFullscreen ? 'absolute top-[58px] left-0 right-0 z-20 px-3 sm:px-6' : 'mb-2'} flex md:hidden items-center gap-2`}>
-        <div className="flex-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar py-1">
+    <div ref={containerRef} className={`relative flex flex-col min-h-0 ${isFullscreen ? 'h-[100dvh] bg-[#050507] p-4' : fullViewport ? 'flex-1 h-full' : 'h-full gap-2'}`}>
+      {/* Mobile compact toolbar: normal flex row (NEVER overlaps header) */}
+      <div className="shrink-0 flex md:hidden items-center gap-2 px-3 py-2 border-b border-white/6 bg-[#07070A]/90">
+        <div className="flex-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           {sectors.map(sec => (
             <button
               key={sec}
               type="button"
               onClick={() => { setSectorFilter(sec); if (sec !== 'All') applyPreset('sector') }}
-              className={`shrink-0 min-h-[36px] px-3 rounded-full border text-[11px] font-medium transition ${
+              className={`shrink-0 min-h-[38px] px-3.5 rounded-full border text-[11px] font-medium transition ${
                 sectorFilter === sec
                   ? 'border-[#D8B77A]/70 bg-[#D8B77A]/18 text-[#F5F1E8]'
-                  : 'border-white/12 bg-[#101014]/85 text-[#B8BAC2]'
+                  : 'border-white/12 bg-[#101014] text-[#B8BAC2]'
               }`}
             >
               {sec}
@@ -480,14 +480,14 @@ export function DigitalTwin3D({
           type="button"
           onClick={() => setControlsSheetOpen(true)}
           aria-label="Open universe controls"
-          className="shrink-0 min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-full border border-white/15 bg-[#101014]/90 text-[#D8B77A]"
+          className="shrink-0 min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-full border border-white/15 bg-[#101014] text-[#D8B77A]"
         >
           <SlidersHorizontal className="w-4 h-4" />
         </button>
       </div>
 
       {/* Desktop floating controls */}
-      <div className={`${fullViewport && !isFullscreen ? 'hidden md:flex absolute top-20 left-6 z-20 flex-col items-start gap-2' : 'hidden md:flex flex-wrap items-center justify-between gap-2 mb-2'} text-[11px]`}>
+      <div className={`${fullViewport && !isFullscreen ? 'hidden md:flex absolute top-4 left-6 z-20 flex-col items-start gap-2' : 'hidden md:flex shrink-0 flex-wrap items-center justify-between gap-2 mb-2'} text-[11px]`}>
         <div className="flex flex-wrap gap-1">
           {sectors.map(sec => (
             <button
@@ -566,7 +566,7 @@ export function DigitalTwin3D({
 
       {/* Canvas or Accessible 2D Table */}
       {mode2D ? (
-        <div className={`${fullViewport ? 'mt-28 md:mt-32 mx-3 sm:mx-6 mb-28 max-h-[60dvh]' : 'max-h-[480px]'} spatial-panel rounded-2xl overflow-auto`}>
+        <div className={`flex-1 min-h-0 overflow-auto ${fullViewport ? 'm-3 md:mt-28 md:mx-6 md:mb-24' : 'max-h-[480px]'} spatial-panel rounded-2xl`}>
           <table className="w-full text-xs text-left tabular">
             <thead className="text-[#8E919B] border-b border-white/10 sticky top-0 bg-[#101014]">
               <tr>
@@ -600,7 +600,7 @@ export function DigitalTwin3D({
           </table>
         </div>
       ) : (
-        <div className={`relative w-full ${isFullscreen ? 'flex-1 mt-2' : fullViewport ? 'h-full' : 'h-[500px] rounded-2xl border border-white/10 bg-[#050507]'} overflow-hidden`}>
+        <div className={`relative w-full ${isFullscreen || fullViewport ? 'flex-1 min-h-0' : 'h-[500px] rounded-2xl border border-white/10 bg-[#050507]'} overflow-hidden`}>
           <canvas
             ref={canvasRef}
             onPointerDown={handlePointerDown}
@@ -615,13 +615,13 @@ export function DigitalTwin3D({
             className="w-full h-full cursor-grab active:cursor-grabbing touch-none"
             aria-label="Interactive 3D Financial Universe"
           />
-          {/* Legend safely above mobile bottom navigation */}
-          <div className="pointer-events-none hidden sm:flex absolute bottom-20 md:bottom-[86px] left-1/2 -translate-x-1/2 flex-wrap justify-center gap-4 text-[10px] text-[#A2A5AF]">
+          {/* Legend safely contained inside canvas area (never overlaps nav or header) */}
+          <div className="pointer-events-none hidden md:flex absolute bottom-[78px] left-1/2 -translate-x-1/2 flex-wrap justify-center gap-4 text-[10px] text-[#A2A5AF]">
             <span>Solid gold = economic link</span>
             <span>Dashed = statistical corr. (not causation)</span>
             <span>Drag orbit · Scroll zoom · Click body</span>
           </div>
-          <div className="pointer-events-none sm:hidden absolute bottom-[148px] left-1/2 -translate-x-1/2 whitespace-nowrap text-[9.5px] text-[#A2A5AF]/90 bg-[#050507]/65 px-2.5 py-1 rounded-full border border-white/8">
+          <div className="pointer-events-none md:hidden absolute bottom-2 left-1/2 -translate-x-1/2 whitespace-nowrap text-[9.5px] text-[#A2A5AF]/95 bg-[#050507]/75 px-2.5 py-1 rounded-full border border-white/10">
             Solid = economic · Dashed = statistical · Pinch zoom
           </div>
         </div>

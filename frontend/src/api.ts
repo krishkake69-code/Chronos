@@ -1,19 +1,34 @@
 import type {
   AnalystExplainResponse,
   AnalystParseResponse,
+  AuthStatusResponse,
   BacktestResponse,
   ContagionFrame,
   DatasetSummary,
   FactorShock,
   NetworkEdge,
   OptimizationResponse,
+  SavedPortfolio,
+  SavedScenario,
   ScenarioAssetImpact,
   ScenarioCatalogItem,
   ScenarioResponse,
+  SimulationHistoryItem,
   SimulationResponse,
+  UserPreferences,
+  WorkspaceResponse,
 } from './types'
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? ''
+
+let csrfToken: string | null = null
+export function setCsrfToken(token: string | null) {
+  csrfToken = token
+}
+
+export function getGoogleLoginUrl(): string {
+  return `${API_BASE}/api/auth/google/start`
+}
 
 interface StaticSnapshot {
   dataSummary: DatasetSummary
@@ -29,7 +44,7 @@ interface StaticSnapshot {
 }
 
 let snapshotPromise: Promise<StaticSnapshot> | null = null
-let useStaticMode = false
+let useStaticQuantMode = false
 
 async function loadSnapshot(): Promise<StaticSnapshot> {
   if (!snapshotPromise) {
@@ -41,16 +56,40 @@ async function loadSnapshot(): Promise<StaticSnapshot> {
   return snapshotPromise
 }
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  if (useStaticMode) throw new Error('STATIC_MODE')
+async function quantReq<T>(path: string, init?: RequestInit): Promise<T> {
+  if (useStaticQuantMode) throw new Error('STATIC_MODE')
   const res = await fetch(`${API_BASE}${path}`, {
     headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
     ...init,
   })
   const ct = res.headers.get('content-type') ?? ''
   if (!res.ok || !ct.includes('application/json')) {
-    if (!API_BASE) useStaticMode = true
+    if (!API_BASE) useStaticQuantMode = true
     throw new Error(`HTTP ${res.status}`)
+  }
+  return res.json() as Promise<T>
+}
+
+// Strict authenticated request — NEVER falls back to fake/static user data
+async function privateReq<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const method = (init.method || 'GET').toUpperCase()
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init.headers as Record<string, string>) || {}),
+  }
+  if (csrfToken && (method === 'POST' || method === 'PATCH' || method === 'DELETE')) {
+    headers['X-CSRF-Token'] = csrfToken
+  }
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    method,
+    headers,
+    credentials: 'include',
+  })
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}))
+    throw new Error(errBody.detail || `Request failed (HTTP ${res.status})`)
   }
   return res.json() as Promise<T>
 }
@@ -185,16 +224,17 @@ function parseLocally(prompt: string): AnalystParseResponse {
 }
 
 export const api = {
+  // --- Public Quantitative Endpoints (with verified static snapshot fallback) ---
   dataSummary: async () => {
-    try { return await req<DatasetSummary>('/api/data/summary') }
+    try { return await quantReq<DatasetSummary>('/api/data/summary') }
     catch { return (await loadSnapshot()).dataSummary }
   },
   defaultPortfolio: async () => {
-    try { return await req<{ weights: Record<string, number> }>('/api/portfolio/default') }
+    try { return await quantReq<{ weights: Record<string, number> }>('/api/portfolio/default') }
     catch { return { weights: (await loadSnapshot()).defaultWeights } }
   },
   scenarioCatalog: async () => {
-    try { return await req<ScenarioCatalogItem[]>('/api/scenarios/catalog') }
+    try { return await quantReq<ScenarioCatalogItem[]>('/api/scenarios/catalog') }
     catch { return (await loadSnapshot()).scenarioCatalog }
   },
   runScenario: async (body: {
@@ -204,11 +244,15 @@ export const api = {
     propagation_steps?: number
     damping?: number
   }) => {
-    try { return await req<ScenarioResponse>('/api/scenarios/run', { method: 'POST', body: JSON.stringify(body) }) }
+    try { return await quantReq<ScenarioResponse>('/api/scenarios/run', { method: 'POST', body: JSON.stringify(body) }) }
     catch {
       const snap = await loadSnapshot()
       if (body.custom_shocks) return computeScenarioLocally(snap, body.custom_shocks, body.weights ?? snap.defaultWeights)
       const sid = body.scenario_id ?? 'combined_macro'
+      if (body.weights) {
+        const cat = snap.scenarioCatalog.find(c => c.id === sid)
+        if (cat) return computeScenarioLocally(snap, cat.shocks, body.weights, cat.id, cat.name, cat.description)
+      }
       return snap.scenarios[sid] ?? snap.scenarios.combined_macro
     }
   },
@@ -220,7 +264,7 @@ export const api = {
     seed: number
     use_ledoit_wolf: boolean
   }) => {
-    try { return await req<SimulationResponse>('/api/simulate', { method: 'POST', body: JSON.stringify(body) }) }
+    try { return await quantReq<SimulationResponse>('/api/simulate', { method: 'POST', body: JSON.stringify(body) }) }
     catch {
       const snap = await loadSnapshot()
       return snap.simulations[body.model] ?? snap.simulations.student_t
@@ -232,20 +276,20 @@ export const api = {
     transaction_cost_bps: number
     current_weights: Record<string, number>
   }) => {
-    try { return await req<OptimizationResponse>('/api/optimize', { method: 'POST', body: JSON.stringify(body) }) }
+    try { return await quantReq<OptimizationResponse>('/api/optimize', { method: 'POST', body: JSON.stringify(body) }) }
     catch { return (await loadSnapshot()).optimization }
   },
   backtest: async (body: { train_days: number; rebalance_days: number; transaction_cost_bps: number }) => {
-    try { return await req<BacktestResponse>('/api/backtest', { method: 'POST', body: JSON.stringify(body) }) }
+    try { return await quantReq<BacktestResponse>('/api/backtest', { method: 'POST', body: JSON.stringify(body) }) }
     catch { return (await loadSnapshot()).backtest }
   },
   parsePrompt: async (prompt: string) => {
-    try { return await req<AnalystParseResponse>('/api/analyst/parse', { method: 'POST', body: JSON.stringify({ prompt }) }) }
+    try { return await quantReq<AnalystParseResponse>('/api/analyst/parse', { method: 'POST', body: JSON.stringify({ prompt }) }) }
     catch { return parseLocally(prompt) }
   },
   explain: async (scenario: ScenarioResponse, simulation: SimulationResponse | null) => {
     try {
-      return await req<AnalystExplainResponse>('/api/analyst/explain', {
+      return await quantReq<AnalystExplainResponse>('/api/analyst/explain', {
         method: 'POST',
         body: JSON.stringify({ scenario, simulation }),
       })
@@ -261,4 +305,42 @@ export const api = {
       }
     }
   },
+
+  // --- Auth & Account Endpoints (real server-side auth only) ---
+  authStatus: async (): Promise<AuthStatusResponse> => {
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/status`, { credentials: 'include' })
+      const ct = res.headers.get('content-type') ?? ''
+      if (!res.ok || !ct.includes('application/json')) {
+        return { configured: false, provider: 'google', authenticated: false, user: null, csrf_token: null }
+      }
+      const status = (await res.json()) as AuthStatusResponse
+      setCsrfToken(status.csrf_token)
+      return status
+    } catch {
+      return { configured: false, provider: 'google', authenticated: false, user: null, csrf_token: null }
+    }
+  },
+  logout: () => privateReq<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  exportAccount: () => privateReq<Record<string, unknown>>('/api/account/export'),
+  deleteAccount: () => privateReq<{ ok: boolean; deleted: boolean }>('/api/account', { method: 'DELETE' }),
+
+  // --- Multi-User Private Workspace Endpoints ---
+  getWorkspace: () => privateReq<WorkspaceResponse>('/api/workspace'),
+  createPortfolio: (body: { name: string; description?: string; weights?: Record<string, number>; clone_sample?: boolean; set_active?: boolean }) =>
+    privateReq<SavedPortfolio>('/api/workspace/portfolios', { method: 'POST', body: JSON.stringify(body) }),
+  updatePortfolio: (id: string, body: { name?: string; description?: string; weights?: Record<string, number>; is_active?: boolean }) =>
+    privateReq<SavedPortfolio>(`/api/workspace/portfolios/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  duplicatePortfolio: (id: string) =>
+    privateReq<SavedPortfolio>(`/api/workspace/portfolios/${encodeURIComponent(id)}/duplicate`, { method: 'POST' }),
+  deletePortfolio: (id: string) =>
+    privateReq<{ ok: boolean }>(`/api/workspace/portfolios/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  saveScenario: (body: { name: string; scenario_id: string; shocks: FactorShock; last_result?: Record<string, unknown> }) =>
+    privateReq<SavedScenario>('/api/workspace/scenarios', { method: 'POST', body: JSON.stringify(body) }),
+  deleteScenario: (id: string) =>
+    privateReq<{ ok: boolean }>(`/api/workspace/scenarios/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  saveSimulation: (body: { model: string; n_paths: number; horizon_days: number; seed: number; portfolio_name?: string; summary: Record<string, unknown> }) =>
+    privateReq<SimulationHistoryItem>('/api/workspace/simulations', { method: 'POST', body: JSON.stringify(body) }),
+  updatePreferences: (body: Partial<Pick<UserPreferences, 'default_model' | 'default_horizon' | 'last_module'>>) =>
+    privateReq<UserPreferences>('/api/workspace/preferences', { method: 'PATCH', body: JSON.stringify(body) }),
 }

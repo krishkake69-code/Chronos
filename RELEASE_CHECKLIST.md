@@ -1,12 +1,17 @@
-# Release Checklist (v1.0.0-rc1)
+# Release Checklist (v1.5.0-rc1)
 
-- [x] All 9 modules preserved and styled consistently (`Overview`, `Financial Universe`, `Scenario Lab`, `Parallel Futures`, `Portfolio Optimizer`, `Historical Time Machine`, `Backtesting`, `AI Risk Analyst`, `Methodology`)
-- [x] Backend quantitative & API tests pass (`7/7 OK`)
-- [x] Frontend TypeScript check and Vite production build pass (`tsc -b && vite build`)
-- [x] Zero exposed API keys or committed secrets (`.env.example` provided)
-- [x] Synthetic calibrated sample data & hypothetical stress-test disclaimers displayed clearly
-- [x] Accessible 2D table fallback and `prefers-reduced-motion` support active
-- [x] Error boundary, loading states, and cancellable 90s Judge Demo verified in code
-- [x] Vercel (`frontend/vercel.json`) and Render (`render.yaml`) configs prepared
-- [ ] Manual physical-device QA across all 9 target viewports (desktop 2560×1440 down to mobile 360×800)
-- [ ] External live deployment & real-time CORS origin lock-down (deferred; no external deploy requested)
+- [x] Public Guest Sample Workspace opens without authentication
+- [x] Prominent `90s Demo`, `Reset`, `Demo complete`, and manual intro replay buttons removed
+- [x] Automatic cinematic intro plays on initial load and every refresh (StrictMode-safe)
+- [x] Mobile header/filter/nav overlap structurally eliminated via flex-column shell
+- [x] Google OAuth 2.0 / OIDC + PKCE `S256` + RS256 JWKS verification implemented (backend + Worker)
+- [x] HttpOnly, SameSite=Lax cookies + CSRF token enforcement on all state-changing private routes
+- [x] Strict per-user data isolation verified (User A vs User B tests pass)
+- [x] Account JSON export & cascading account deletion implemented and tested
+- [x] Backend tests pass (`11/11` in `pytest`)
+- [x] Worker JS syntax check passes (`node --check frontend/worker/index.js`)
+- [x] Frontend TypeScript & Vite production build pass (`tsc -b && vite build`)
+- [x] Zero secrets bundled in `frontend/dist/`
+- [x] Privacy Policy, Terms of Use, synthetic-data & non-advisory disclosures included
+- [ ] **Manual configuration required:** Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, and bind Cloudflare D1 `chronos-db`
+- [ ] **Manual live verification:** End-to-end Google sign-in on deployed HTTPS domain + physical-device viewport check (`320×568`–`1920×1080`)

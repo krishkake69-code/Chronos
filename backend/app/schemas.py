@@ -217,3 +217,103 @@ class AnalystExplainResponse(BaseModel):
     assumptions: List[str]
     limitations: List[str]
     suggested_actions: List[str]
+
+
+# --- Multi-User Auth & Personal Workspace Schemas (Q15) ---
+
+class UserProfile(BaseModel):
+    id: str
+    email: str
+    name: str
+    picture: str = ""
+    created_at: str
+
+
+class AuthStatusResponse(BaseModel):
+    configured: bool
+    provider: Literal["google"] = "google"
+    authenticated: bool
+    user: Optional[UserProfile] = None
+    csrf_token: Optional[str] = None
+
+
+class UserPreferences(BaseModel):
+    default_model: Literal["gbm", "student_t", "garch"] = "student_t"
+    default_horizon: int = Field(default=252, ge=10, le=756)
+    last_module: str = "overview"
+    updated_at: Optional[str] = None
+
+
+class UserPreferencesUpdate(BaseModel):
+    default_model: Optional[Literal["gbm", "student_t", "garch"]] = None
+    default_horizon: Optional[int] = Field(default=None, ge=10, le=756)
+    last_module: Optional[str] = Field(default=None, max_length=40)
+
+
+class PortfolioCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=240)
+    weights: Optional[Dict[str, float]] = None
+    clone_sample: bool = False
+    set_active: bool = True
+
+
+class PortfolioUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    description: Optional[str] = Field(default=None, max_length=240)
+    weights: Optional[Dict[str, float]] = None
+    is_active: Optional[bool] = None
+
+
+class SavedPortfolio(BaseModel):
+    id: str
+    name: str
+    description: str
+    weights: Dict[str, float]
+    is_active: bool
+    created_at: str
+    updated_at: str
+
+
+class SavedScenarioCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    scenario_id: str = Field(default="custom", max_length=48)
+    shocks: FactorShock
+    last_result: Optional[Dict[str, object]] = None
+
+
+class SavedScenario(BaseModel):
+    id: str
+    name: str
+    scenario_id: str
+    shocks: Dict[str, float]
+    last_result: Optional[Dict[str, object]] = None
+    created_at: str
+
+
+class SimulationHistoryCreateRequest(BaseModel):
+    model: Literal["gbm", "student_t", "garch"]
+    n_paths: int = Field(ge=500, le=25000)
+    horizon_days: int = Field(ge=10, le=756)
+    seed: int = 42
+    portfolio_name: str = Field(default="", max_length=80)
+    summary: Dict[str, object]
+
+
+class SimulationHistoryItem(BaseModel):
+    id: str
+    model: str
+    n_paths: int
+    horizon_days: int
+    seed: int
+    portfolio_name: str
+    summary: Dict[str, object]
+    created_at: str
+
+
+class WorkspaceResponse(BaseModel):
+    portfolios: List[SavedPortfolio]
+    saved_scenarios: List[SavedScenario]
+    simulation_history: List[SimulationHistoryItem]
+    preferences: UserPreferences
+

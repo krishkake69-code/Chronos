@@ -181,3 +181,63 @@ export interface AnalystExplainResponse {
   limitations: string[]
   suggested_actions: string[]
 }
+
+export interface UserProfile {
+  id: string
+  email: string
+  name: string
+  picture: string
+  created_at: string
+}
+
+export interface AuthStatusResponse {
+  configured: boolean
+  provider: 'google'
+  authenticated: boolean
+  user: UserProfile | null
+  csrf_token: string | null
+}
+
+export interface UserPreferences {
+  default_model: 'gbm' | 'student_t' | 'garch'
+  default_horizon: number
+  last_module: string
+  updated_at?: string
+}
+
+export interface SavedPortfolio {
+  id: string
+  name: string
+  description: string
+  weights: Record<string, number>
+  is_active: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface SavedScenario {
+  id: string
+  name: string
+  scenario_id: string
+  shocks: FactorShock
+  last_result?: Record<string, unknown> | null
+  created_at: string
+}
+
+export interface SimulationHistoryItem {
+  id: string
+  model: string
+  n_paths: number
+  horizon_days: number
+  seed: number
+  portfolio_name: string
+  summary: Record<string, unknown>
+  created_at: string
+}
+
+export interface WorkspaceResponse {
+  portfolios: SavedPortfolio[]
+  saved_scenarios: SavedScenario[]
+  simulation_history: SimulationHistoryItem[]
+  preferences: UserPreferences
+}
