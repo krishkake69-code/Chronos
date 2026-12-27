@@ -447,7 +447,7 @@ export function DigitalTwin3D({
       if (isPanRef.current) {
         targetPanRef.current = { x: targetPanRef.current.x + dx, y: targetPanRef.current.y + dy }
       } else {
-        targetYawRef.current += dx * 0.0068
+        targetYawRef.current -= dx * 0.0068
         targetPitchRef.current = Math.max(-1.05, Math.min(1.05, targetPitchRef.current + dy * 0.0058))
       }
     }
