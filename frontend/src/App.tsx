@@ -9,6 +9,7 @@ import {
   Compass,
   Cpu,
   Globe,
+  MoreHorizontal,
   Play,
   RotateCcw,
   ShieldAlert,
@@ -99,6 +100,8 @@ export default function App() {
   const [contagionStep, setContagionStep] = useState(4)
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>('HDFCBANK')
   const [inspectorOpen, setInspectorOpen] = useState(true)
+  const [moreOpen, setMoreOpen] = useState(false)
+  const [mobileAssetSheet, setMobileAssetSheet] = useState(false)
   const [customShock, setCustomShock] = useState<FactorShock>({
     oil_pct: 40,
     inrusd_pct: 10,
@@ -385,7 +388,7 @@ export default function App() {
 
       {/* FULL-VIEWPORT SPATIAL UNIVERSE (Overview & Financial Universe) */}
       {isSpatial ? (
-        <main className="relative w-full h-screen overflow-hidden">
+        <main className="relative w-full h-[100dvh] overflow-hidden">
           <DigitalTwin3D
             fullViewport
             assets={data.assets}
@@ -394,8 +397,32 @@ export default function App() {
             scenario={scenario}
             contagionStep={contagionStep}
             selectedSymbol={selectedSymbol}
-            onSelect={sym => { setSelectedSymbol(sym); setInspectorOpen(true) }}
+            onSelect={sym => {
+              setSelectedSymbol(sym)
+              setInspectorOpen(true)
+              if (typeof window !== 'undefined' && window.innerWidth < 768) setMobileAssetSheet(true)
+            }}
           />
+
+          {/* Mobile compact financial context strip (safely above bottom nav) */}
+          <div className="md:hidden fixed bottom-[82px] left-3 right-3 z-20 spatial-panel rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-[9.5px] tracking-[0.18em] text-[#D8B77A] uppercase truncate">{scenario?.name ?? 'Active Shock'}</div>
+              <div className="flex items-baseline gap-2.5 tabular mt-0.5">
+                <span className={`text-base font-semibold ${(scenario?.portfolio_total_pct ?? 0) < 0 ? 'text-[#FF657C]' : 'text-[#42D6A4]'}`}>
+                  {scenario ? pctRaw(scenario.portfolio_total_pct) : '—'}
+                </span>
+                <span className="text-[11px] text-[#8E919B]">Wave {contagionStep}/{scenario ? scenario.contagion_timeline.length - 1 : 4}</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMobileAssetSheet(true)}
+              className="shrink-0 min-h-[38px] px-3 rounded-full border border-[#D8B77A]/45 bg-[#D8B77A]/12 text-[#D8B77A] text-[11px] font-semibold"
+            >
+              {selectedAsset?.symbol ?? 'Inspect'}
+            </button>
+          </div>
 
           {/* Editorial Title & Primary Callout (Overview only) */}
           {view === 'overview' && (
@@ -870,10 +897,10 @@ export default function App() {
         </main>
       )}
 
-      {/* Floating Spatial Bottom Command Dock (replaces bulky sidebar) */}
+      {/* Desktop Floating Spatial Command Dock */}
       <nav
         aria-label="Spatial command dock"
-        className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 spatial-panel rounded-full px-2 py-1.5 flex items-center gap-0.5 max-w-[96vw] overflow-x-auto"
+        className="hidden md:flex fixed bottom-4 left-1/2 -translate-x-1/2 z-40 spatial-panel rounded-full px-2 py-1.5 items-center gap-0.5 max-w-[96vw] overflow-x-auto"
       >
         {DOCK_ITEMS.map(({ id, label, short, icon: Icon }) => {
           const active = view === id
@@ -891,11 +918,144 @@ export default function App() {
               }`}
             >
               <Icon className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">{short}</span>
+              <span className="hidden lg:inline">{short}</span>
             </button>
           )
         })}
       </nav>
+
+      {/* Mobile Native 5-Tab Bottom Navigation Bar */}
+      <nav
+        aria-label="Mobile navigation"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#0A0A0E]/95 backdrop-blur-xl border-t border-white/10 px-2 pt-1.5 pb-safe grid grid-cols-5 gap-1"
+      >
+        {([
+          { id: 'overview', label: 'Overview', icon: Compass },
+          { id: 'universe', label: 'Universe', icon: Globe },
+          { id: 'scenario', label: 'Scenario', icon: ShieldAlert },
+          { id: 'optimizer', label: 'Portfolio', icon: Cpu },
+        ] as { id: ViewId; label: string; icon: typeof Activity }[]).map(({ id, label, icon: Icon }) => {
+          const active = view === id
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => { setView(id); setMoreOpen(false) }}
+              className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-medium transition ${
+                active ? 'text-[#D8B77A]' : 'text-[#8E919B]'
+              }`}
+            >
+              <Icon className={`w-4 h-4 ${active ? 'text-[#D8B77A]' : ''}`} />
+              <span>{label}</span>
+            </button>
+          )
+        })}
+        <button
+          type="button"
+          onClick={() => setMoreOpen(true)}
+          className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-medium transition ${
+            ['futures', 'timemachine', 'backtest', 'analyst', 'methodology'].includes(view) ? 'text-[#D8B77A]' : 'text-[#8E919B]'
+          }`}
+        >
+          <MoreHorizontal className="w-4 h-4" />
+          <span>More</span>
+        </button>
+      </nav>
+
+      {/* Mobile More Navigation Bottom Sheet */}
+      {moreOpen && (
+        <div className="fixed inset-0 z-50 md:hidden flex items-end">
+          <button
+            type="button"
+            aria-label="Close navigation menu"
+            onClick={() => setMoreOpen(false)}
+            className="backdrop-enter absolute inset-0 bg-black/65"
+          />
+          <div className="sheet-enter relative w-full rounded-t-3xl border-t border-white/15 bg-[#101014] px-5 pt-4 pb-safe flex flex-col gap-2">
+            <div className="flex items-center justify-between pb-2">
+              <span className="font-display text-lg text-[#F5F1E8]">Explore Modules</span>
+              <button type="button" onClick={() => setMoreOpen(false)} aria-label="Close" className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-full bg-white/5 text-[#F5F1E8]">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {DOCK_ITEMS.filter(i => ['futures', 'timemachine', 'backtest', 'analyst', 'methodology'].includes(i.id)).map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => { setView(id); setMoreOpen(false) }}
+                className={`min-h-[48px] flex items-center gap-3 px-4 rounded-2xl border text-sm font-medium transition ${
+                  view === id
+                    ? 'border-[#D8B77A]/50 bg-[#D8B77A]/12 text-[#D8B77A]'
+                    : 'border-white/8 bg-white/[0.03] text-[#F5F1E8]'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Asset Inspector Bottom Sheet */}
+      {mobileAssetSheet && selectedAsset && (
+        <div className="fixed inset-0 z-50 md:hidden flex items-end">
+          <button
+            type="button"
+            aria-label="Close asset details"
+            onClick={() => setMobileAssetSheet(false)}
+            className="backdrop-enter absolute inset-0 bg-black/65"
+          />
+          <div className="sheet-enter relative w-full rounded-t-3xl border-t border-white/15 bg-[#101014] px-5 pt-4 pb-safe flex flex-col gap-3 text-xs">
+            <div className="flex items-start justify-between">
+              <div>
+                <div className="text-[10px] tracking-[0.2em] text-[#D8B77A] uppercase">{selectedAsset.sector}</div>
+                <div className="font-display text-2xl text-[#F5F1E8] mt-0.5">{selectedAsset.symbol}</div>
+                <div className="text-[#8E919B]">{selectedAsset.name}</div>
+              </div>
+              <button type="button" onClick={() => setMobileAssetSheet(false)} aria-label="Close" className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-full bg-white/5 text-[#F5F1E8]">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3 tabular border-t border-white/10 pt-3">
+              <div>
+                <div className="text-[10px] text-[#8E919B]">Exposure</div>
+                <div className="text-base font-semibold">{((weights[selectedAsset.symbol] ?? 0) * 100).toFixed(1)}%</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#8E919B]">Shock Impact</div>
+                <div className={`text-base font-semibold ${(selectedImpact?.total_pct ?? 0) < 0 ? 'text-[#FF657C]' : 'text-[#42D6A4]'}`}>
+                  {selectedImpact ? pctRaw(selectedImpact.total_pct) : '0.00%'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#8E919B]">Annual Vol</div>
+                <div className="text-sm">{((data.annual_vol[selectedAsset.symbol] ?? 0) * 100).toFixed(1)}%</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#8E919B]">Max Drawdown</div>
+                <div className="text-sm text-[#FF657C]">{((data.max_drawdown[selectedAsset.symbol] ?? 0) * 100).toFixed(1)}%</div>
+              </div>
+            </div>
+            {scenario && (
+              <div className="border-t border-white/10 pt-3 flex flex-col gap-1.5 pb-2">
+                <div className="flex justify-between text-[11px]">
+                  <span className="text-[#8E919B]">Wave {contagionStep} · {scenario.contagion_timeline[contagionStep]?.label}</span>
+                  <span className="tabular text-[#D8B77A]">{pctRaw(scenario.contagion_timeline[contagionStep]?.cumulative_portfolio_pct ?? 0)}</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={scenario.contagion_timeline.length - 1}
+                  value={contagionStep}
+                  onChange={e => setContagionStep(Number(e.target.value))}
+                  className="w-full accent-[#D8B77A]"
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   )
 }
